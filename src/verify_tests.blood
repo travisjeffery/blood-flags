@@ -1,0 +1,304 @@
+/// `pkg/verify` property tests and exhaustive finite-state model-checking tests for `blood-flags`.
+namespace flags
+
+priv fn draw_small_value(mut t: std.Tape, depth: u64) -> Value {
+    let max_kind: u64 = if depth == 0u64 { 7u64 } else { 5u64 }
+    let kind = t.pick(max_kind)
+    if kind == 0u64 {
+        .Null
+    } else if kind == 1u64 {
+        .Bool(t.bool())
+    } else if kind == 2u64 {
+        .Int(t.int_span(-10_000i64, 10_000i64))
+    } else if kind == 3u64 {
+        .Str(t.ascii(16u64))
+    } else if kind == 4u64 {
+        let len = t.pick(4u64)
+        let items: Vec<Value> = Vec.with_capacity(len)
+        for _ in 0u64..len {
+            items.push(draw_small_value(mut t, depth + 1u64))
+        }
+        .Array(items)
+    } else if kind == 5u64 {
+        let len = t.pick(4u64)
+        let map: Map<str, Value> = Map.new()
+        for i in 0u64..len {
+            map.insert("k$i", draw_small_value(mut t, depth + 1u64))
+        }
+        .Object(map)
+    } else {
+        .Int(t.int_span(0i64, 100i64))
+    }
+}
+
+priv fn draw_context(mut t: std.Tape) -> Context {
+    let ctx = if t.bool() {
+        Context.for_key(t.ascii(16u64))
+    } else {
+        Context.empty()
+    }
+    let n = t.pick(5u64)
+    for i in 0u64..n {
+        let key = "a${t.pick(4u64)}"
+        if i % 2u64 == 0u64 {
+            ctx.set(key, .Str(t.ascii(12u64)))
+        } else {
+            ctx.set(key, .Int(t.int_span(-50i64, 50i64)))
+        }
+    }
+    ctx
+}
+
+priv fn build_rollout_flag(key: str, weight: u32) -> FlagSet {
+    let flag = Flag.boolean(key, false).with_rule(Rule {
+        name: "gradual",
+        predicate: Predicate.all([]),
+        allocation: .Rollout(Rollout.new([Bucket { variant: "on", weight }])),
+    })
+    FlagSet.new().with_flag(move flag)
+}
+
+test "verify property: bucket_key is always in range 0..BASIS_POINTS_TOTAL and deterministic" {
+    verify.property(.{ name: "bucket_range_and_stability", seed: 101u64, trials: 400u64 }) { mut t =>
+        let salt = t.ascii(32u64)
+        let subject = t.ascii(32u64)
+        let b1 = bucket_key(salt, subject)
+        let b2 = bucket_key(salt, subject)
+        b1 < BASIS_POINTS_TOTAL && b1 == b2
+    }
+}
+
+test "verify property: evaluation is deterministic for arbitrary flags, rules, and contexts" {
+    verify.property(.{ name: "evaluation_deterministic", seed: 202u64, trials: 300u64 }) { mut t =>
+        let threshold = t.int_span(-50i64, 50i64)
+        let weight = t.uint_span(0u64, BASIS_POINTS_TOTAL.to_u64()).to_u32()
+        let enabled = t.bool()
+        let flag = Flag.boolean("prop-flag", false)
+            .with_state(if enabled { .Enabled } else { .Disabled })
+            .with_rule(Rule {
+                name: "numeric",
+                predicate: Predicate.greater_or_equal("a1", .Int(threshold)),
+                allocation: .Variant("on"),
+            })
+            .with_rule(Rule {
+                name: "rollout",
+                predicate: Predicate.exists("a0"),
+                allocation: .Rollout(Rollout.new([Bucket { variant: "on", weight }])),
+            })
+        let fs = FlagSet.new().with_flag(move flag)
+        let ctx = draw_context(mut t)
+
+        let r1 = evaluate_bool(fs, "prop-flag", false, ctx)
+        let r2 = evaluate_bool(fs, "prop-flag", false, ctx)
+        r1 == r2
+    }
+}
+
+test "verify property: rollout assignment is monotonic as percentage weight increases" {
+    verify.property(.{ name: "rollout_monotonicity", seed: 303u64, trials: 500u64 }) { mut t =>
+        let flag_key = t.ascii(20u64)
+        let raw_user = t.ascii(20u64)
+        let user = if raw_user.is_empty() { "u" } else { raw_user }
+        let w_a = t.uint_span(0u64, BASIS_POINTS_TOTAL.to_u64()).to_u32()
+        let w_b = t.uint_span(0u64, BASIS_POINTS_TOTAL.to_u64()).to_u32()
+        let lo = if w_a <= w_b { w_a } else { w_b }
+        let hi = if w_a <= w_b { w_b } else { w_a }
+
+        let fs_lo = build_rollout_flag(flag_key, lo)
+        let fs_hi = build_rollout_flag(flag_key, hi)
+        let ctx = Context.for_key(user)
+
+        let d_lo = evaluate_bool(fs_lo, flag_key, false, ctx)
+        let d_hi = evaluate_bool(fs_hi, flag_key, false, ctx)
+
+        // Both must succeed, and if `on` at `lo` it MUST remain `on` at `hi`.
+        d_lo.is_ok() && d_hi.is_ok() && (!d_lo.value || d_hi.value)
+    }
+}
+
+test "verify property: Context.merge is associative with Context.empty as identity" {
+    verify.property(.{ name: "context_merge_monoid", seed: 404u64, trials: 250u64 }) { mut t =>
+        let a = draw_context(mut t)
+        let b = draw_context(mut t)
+        let c = draw_context(mut t)
+        let e = Context.empty()
+
+        let left_assoc = Context.merge(Context.merge(a, b), c)
+        let right_assoc = Context.merge(a, Context.merge(b, c))
+        let left_id = Context.merge(e, a)
+        let right_id = Context.merge(a, e)
+
+        left_assoc == right_assoc && left_id == a && right_id == a
+    }
+}
+
+test "verify property: Value JSON encode and parse round-trip identically" {
+    verify.property(.{ name: "value_json_roundtrip", seed: 505u64, trials: 300u64 }) { mut t =>
+        let v = draw_small_value(mut t, 0u64)
+        let encoded = v.to_json_str()
+        match try Value.parse_json(encoded) {
+            .Ok(decoded) => decoded == v,
+            .Err(_) => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive finite-state model check (`verify.spec` + `Spec.explore`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FlagPhase {
+    Absent
+    Disabled
+    Enabled
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct RolloutState {
+    pub phase: FlagPhase
+    /// Rollout percentage in basis points (steps of 2500: 0, 2500, 5000, 7500, 10000).
+    pub weight: u32
+    /// Bitmask of subjects (0..8) previously observed as `true` during the current enabled epoch.
+    pub seen_on_mask: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RolloutAction {
+    CreateDisabled
+    Enable
+    Disable
+    Promote
+    Remove
+}
+
+@derive(Copy, Eq)
+priv struct RolloutModel {}
+
+priv fn cohort_mask(weight: u32) -> u8 {
+    let fs = build_rollout_flag("model-flag", weight)
+    let mask: u8 = 0u8
+    for i in 0u8..8u8 {
+        let user = "cohort-$i"
+        let d = evaluate_bool(fs, "model-flag", false, Context.for_key(user))
+        if d.is_ok() && d.value {
+            mask = mask | (1u8 << i)
+        }
+    }
+    mask
+}
+
+impl verify.Named<RolloutAction> for RolloutModel {
+    fn action_name(_m: RolloutModel, a: RolloutAction) -> str {
+        match a {
+            .CreateDisabled => "create_disabled",
+            .Enable => "enable",
+            .Disable => "disable",
+            .Promote => "promote",
+            .Remove => "remove",
+        }
+    }
+}
+
+impl verify.Model<RolloutState, RolloutAction> for RolloutModel {
+    fn init(_m: RolloutModel, mut out: Vec<RolloutState>) {
+        out.push(RolloutState { phase: .Absent, weight: 0u32, seen_on_mask: 0u8 })
+    }
+
+    fn actions(_m: RolloutModel, s: RolloutState, mut out: Vec<RolloutAction>) {
+        match s.phase {
+            .Absent => out.push(.CreateDisabled),
+            .Disabled => {
+                out.push(.Enable)
+                out.push(.Remove)
+            },
+            .Enabled => {
+                if s.weight < BASIS_POINTS_TOTAL {
+                    out.push(.Promote)
+                }
+                out.push(.Disable)
+                out.push(.Remove)
+            },
+        }
+    }
+
+    fn step(_m: RolloutModel, s: RolloutState, a: RolloutAction) -> Option<RolloutState> {
+        match a {
+            .CreateDisabled => {
+                if s.phase is .Absent {
+                    .Some(RolloutState { phase: .Disabled, weight: 0u32, seen_on_mask: 0u8 })
+                } else {
+                    .None
+                }
+            },
+            .Enable => {
+                if s.phase is .Disabled {
+                    let mask = cohort_mask(s.weight)
+                    .Some(RolloutState { phase: .Enabled, weight: s.weight, seen_on_mask: mask })
+                } else {
+                    .None
+                }
+            },
+            .Disable => {
+                if s.phase is .Enabled {
+                    .Some(RolloutState { phase: .Disabled, weight: s.weight, seen_on_mask: 0u8 })
+                } else {
+                    .None
+                }
+            },
+            .Promote => {
+                if s.phase is .Enabled && s.weight < BASIS_POINTS_TOTAL {
+                    let next_w = s.weight + 2500u32
+                    let next_mask = s.seen_on_mask | cohort_mask(next_w)
+                    .Some(RolloutState { phase: .Enabled, weight: next_w, seen_on_mask: next_mask })
+                } else {
+                    .None
+                }
+            },
+            .Remove => {
+                if !(s.phase is .Absent) {
+                    .Some(RolloutState { phase: .Absent, weight: 0u32, seen_on_mask: 0u8 })
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+
+    fn check(_m: RolloutModel, s: RolloutState, mut broken: Vec<verify.FailureId>) {
+        match s.phase {
+            .Absent => {
+                let d = evaluate_bool(FlagSet.new(), "model-flag", false, Context.for_key("cohort-0"))
+                if !(d.is_err() && d.error_code == .Some(.FlagNotFound)) {
+                    broken.push(verify.FailureId.invariant("absent", .Custom("expected_flag_not_found")))
+                }
+            },
+            .Disabled => {
+                let f = Flag.boolean("model-flag", true).with_state(.Disabled)
+                let d = evaluate_bool(FlagSet.new().with_flag(move f), "model-flag", true, Context.for_key("cohort-0"))
+                if !(d.is_ok() && !d.value && d.reason == .Disabled) {
+                    broken.push(verify.FailureId.invariant("disabled", .Custom("expected_disabled_off")))
+                }
+            },
+            .Enabled => {
+                let cur_mask = cohort_mask(s.weight)
+                // Every subject previously enabled in this epoch must stay enabled as weight increases.
+                if (s.seen_on_mask & cur_mask) != s.seen_on_mask {
+                    broken.push(verify.FailureId.invariant("promote", .Custom("rollout_non_monotonic")))
+                }
+                if s.weight == 0u32 && cur_mask != 0u8 {
+                    broken.push(verify.FailureId.invariant("zero_weight", .Custom("expected_none_enabled")))
+                }
+                if s.weight == BASIS_POINTS_TOTAL && cur_mask != 0xffu8 {
+                    broken.push(verify.FailureId.invariant("full_weight", .Custom("expected_all_enabled")))
+                }
+            },
+        }
+    }
+}
+
+test "verify model: exhaustive state-space exploration proves rollout lifecycle invariants" {
+    let sp = verify.spec<RolloutModel, RolloutState, RolloutAction>(RolloutModel {})
+    let space = sp.explore(.{ name: "rollout_lifecycle", deadlock: true })
+    assert space.states_len() > 0u64
+}

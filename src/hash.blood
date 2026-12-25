@@ -1,0 +1,89 @@
+/// Deterministic MurmurHash3 32-bit (`x86_32`) hashing and basis-point bucketing.
+///
+/// Percentage rollouts hash `"<salt>:<subject>"` with `murmur3_32(bytes, 0)` and reduce modulo
+/// `BASIS_POINTS_TOTAL` (`10_000`), producing a stable bucket in `0..10_000` (each unit is 0.01%)
+/// across evaluations, processes, and architectures.
+namespace flags
+
+/// Total number of basis points in a 100.00% percentage rollout (`10_000`).
+pub const BASIS_POINTS_TOTAL: u32 = 10_000u32
+
+priv const MURMUR3_C1: u32 = 0xcc9e2d51u32
+priv const MURMUR3_C2: u32 = 0x1b873593u32
+
+/// Computes the canonical Austin Appleby MurmurHash3 32-bit (`x86_32`) digest of `data`
+/// with the given 32-bit `seed`.
+///
+/// Pure Blood, zero `unsafe`, endian-independent (reads 4-byte blocks little-endian).
+/// Not cryptographic; designed solely for fast, uniform, deterministic feature-flag bucketing.
+@overflow(wrap)
+pub fn murmur3_32(data: [u8], seed: u32) -> u32 {
+    let len: u64 = data.len()
+    let nblocks: u64 = len / 4u64
+    let h1: u32 = seed
+
+    let i: u64 = 0u64
+    while i < nblocks {
+        let off: u64 = i * 4u64
+        let k1: u32 = data[off].to_u32()
+            | (data[off + 1u64].to_u32() << 8u32)
+            | (data[off + 2u64].to_u32() << 16u32)
+            | (data[off + 3u64].to_u32() << 24u32)
+        k1 = k1 * MURMUR3_C1
+        k1 = k1.rotate_left(15u32)
+        k1 = k1 * MURMUR3_C2
+
+        h1 = h1 ^ k1
+        h1 = h1.rotate_left(13u32)
+        h1 = (h1 * 5u32) + 0xe6546b64u32
+        i += 1u64
+    }
+
+    let tail_off: u64 = nblocks * 4u64
+    let rem: u64 = len & 3u64
+    let k1: u32 = 0u32
+    if rem == 3u64 {
+        k1 = k1 ^ (data[tail_off + 2u64].to_u32() << 16u32)
+        k1 = k1 ^ (data[tail_off + 1u64].to_u32() << 8u32)
+        k1 = k1 ^ data[tail_off].to_u32()
+        k1 = k1 * MURMUR3_C1
+        k1 = k1.rotate_left(15u32)
+        k1 = k1 * MURMUR3_C2
+        h1 = h1 ^ k1
+    } else if rem == 2u64 {
+        k1 = k1 ^ (data[tail_off + 1u64].to_u32() << 8u32)
+        k1 = k1 ^ data[tail_off].to_u32()
+        k1 = k1 * MURMUR3_C1
+        k1 = k1.rotate_left(15u32)
+        k1 = k1 * MURMUR3_C2
+        h1 = h1 ^ k1
+    } else if rem == 1u64 {
+        k1 = k1 ^ data[tail_off].to_u32()
+        k1 = k1 * MURMUR3_C1
+        k1 = k1.rotate_left(15u32)
+        k1 = k1 * MURMUR3_C2
+        h1 = h1 ^ k1
+    }
+
+    h1 = h1 ^ len.to_u32()
+    h1 = h1 ^ (h1 >> 16u32)
+    h1 = h1 * 0x85ebca6bu32
+    h1 = h1 ^ (h1 >> 13u32)
+    h1 = h1 * 0xc2b2ae35u32
+    h1 = h1 ^ (h1 >> 16u32)
+    h1
+}
+
+/// Computes the deterministic rollout bucket in `0..BASIS_POINTS_TOTAL` (`0..10_000`) for
+/// `salt` (typically the flag key) and `subject` (typically the context's targeting key or
+/// `bucket_by` attribute).
+///
+/// The hashed input is `"${salt}:${subject}"` (UTF-8 bytes) with MurmurHash3 32-bit seed `0`,
+/// reduced modulo `10_000`.
+pub fn bucket_key(salt: str, subject: str) -> u32 ensures { r => r < BASIS_POINTS_TOTAL } {
+    let buf = std.bytes.Bytes.with_capacity(salt.len() + 1u64 + subject.len())
+    buf.push_str(salt)
+    buf.push_byte(':')
+    buf.push_str(subject)
+    murmur3_32(buf.view_of(), 0u32) % BASIS_POINTS_TOTAL
+}

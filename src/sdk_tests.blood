@@ -1,0 +1,161 @@
+/// Tests for the OpenFeature-compatible SDK (`Api`, `Client`, `Provider`, `Hook`)
+/// and Blood's `Evaluator` service layers.
+namespace flags
+
+priv fn hook_inject_region(hc: HookContext) -> Option<Context> {
+    if hc.context.get_view("region") is .None {
+        .Some(Context.empty().with_str("region", "eu-west"))
+    } else {
+        .None
+    }
+}
+
+priv fn hook_override_tier(_hc: HookContext) -> Option<Context> {
+    .Some(Context.empty().with_str("tier", "gold"))
+}
+
+priv struct ConstProvider {
+    pub label: str
+}
+
+impl Provider for ConstProvider {
+    fn metadata(p: ConstProvider) -> ProviderMetadata {
+        ProviderMetadata { name: p.label.clone() }
+    }
+    fn resolve_bool(_p: ConstProvider, key: str, _default_value: bool, _context: Context) -> Details<bool> {
+        Details.ok(key, true, .Some("always-on"), .Static)
+    }
+    fn resolve_str(p: ConstProvider, key: str, _default_value: str, _context: Context) -> Details<str> {
+        Details.ok(key, p.label.clone(), .Some("label"), .Static)
+    }
+    fn resolve_int(_p: ConstProvider, key: str, _default_value: i64, _context: Context) -> Details<i64> {
+        Details.ok(key, 7i64, .Some("seven"), .Static)
+    }
+    fn resolve_float(_p: ConstProvider, key: str, _default_value: f64, _context: Context) -> Details<f64> {
+        Details.ok(key, 2.5, .Some("two-half"), .Static)
+    }
+    fn resolve_object(_p: ConstProvider, key: str, move default_value: Value, _context: Context) -> Details<Value> {
+        Details.ok(key, move default_value, .None, .Static)
+    }
+    fn resolve_value(_p: ConstProvider, key: str, move default_value: Value, _context: Context) -> Details<Value> {
+        Details.ok(key, move default_value, .None, .Static)
+    }
+}
+
+test "OpenFeature Api and Client merge global, client, and invocation contexts in precedence order" {
+    let flag = Flag.boolean("gated", false).with_rule(Rule {
+        name: "all-three-layers",
+        predicate: Predicate.all([
+            Predicate.equals("env", .Str("prod")),
+            Predicate.equals("service", .Str("billing")),
+            Predicate.equals("user_role", .Str("admin")),
+            Predicate.equals("targetingKey", .Str("user-99")),
+        ]),
+        allocation: .Variant("on"),
+    })
+    let provider = MemoryProvider.new(FlagSet.new().with_flag(move flag))
+    let api = Api.new(move provider)
+        .with_context(Context.for_key("global-key").with_str("env", "prod").with_str("service", "core"))
+
+    assert api.provider_metadata().name == "in-memory"
+
+    let client = api.client("billing-domain")
+        .with_context(Context.empty().with_str("service", "billing"))
+    assert client.domain() == "billing-domain"
+
+    let invocation = Context.for_key("user-99").with_str("user_role", "admin")
+    let details = client.bool_details("gated", false, invocation)
+    assert details.is_ok() && details.value && details.reason == .TargetingMatch
+
+    // Without invocation targeting_key, global-key stays active so targetingKey != "user-99".
+    let miss = client.bool_details("gated", false, Context.empty().with_str("user_role", "admin"))
+    assert miss.is_ok() && !miss.value && miss.reason == .Default
+}
+
+test "OpenFeature before hooks enrich evaluation context in API-then-client order" {
+    let flag = Flag.boolean("hooked-flag", false).with_rule(Rule {
+        name: "hook-attrs",
+        predicate: Predicate.all([
+            Predicate.equals("region", .Str("eu-west")),
+            Predicate.equals("tier", .Str("gold")),
+        ]),
+        allocation: .Variant("on"),
+    })
+    let provider = MemoryProvider.new(FlagSet.new().with_flag(move flag))
+    let api = Api.new(move provider)
+        .with_hook(Hook.before_only("inject-region", hook_inject_region))
+
+    let client = api.into_client("edge")
+        .with_hook(Hook.before_only("override-tier", hook_override_tier))
+
+    // Neither attribute is in invocation context; both are injected by before hooks.
+    assert client.bool_value("hooked-flag", false, Context.empty())
+
+    // Explicit invocation attribute ("us-east") is preserved by hook_inject_region, causing non-match.
+    assert !client.bool_value("hooked-flag", false, Context.empty().with_str("region", "us-east"))
+}
+
+test "NoopProvider and custom Provider implementations work through Client" {
+    let noop = Client.new(NoopProvider.new())
+    assert noop.provider_metadata().name == "noop"
+    assert noop.bool_value("any", true, Context.empty())
+    assert noop.str_value("any", "def", Context.empty()) == "def"
+    assert noop.int_value("any", 11i64, Context.empty()) == 11i64
+    assert noop.float_value("any", 1.25, Context.empty()) == 1.25
+    assert noop.object_value("any", Value.object(), Context.empty()) == Value.object()
+
+    let custom = Client.new(ConstProvider { label: "custom-v1" })
+    assert custom.provider_metadata().name == "custom-v1"
+    assert custom.bool_value("x", false, Context.empty())
+    assert custom.str_value("x", "", Context.empty()) == "custom-v1"
+    assert custom.int_value("x", 0i64, Context.empty()) == 7i64
+    assert custom.float_value("x", 0.0, Context.empty()) == 2.5
+}
+
+test "MemoryProvider supports live flag mutation and removal" {
+    let provider = MemoryProvider.new(FlagSet.new())
+    provider.set_flag(Flag.boolean("live", true))
+    assert provider.resolve_bool("live", false, Context.empty()).value
+
+    let removed = provider.remove_flag("live")
+    assert removed is .Some(_)
+    let after = provider.resolve_bool("live", false, Context.empty())
+    assert after.is_err() && after.error_code == .Some(.FlagNotFound)
+}
+
+test "Evaluator service wires Noop and Memory layers cleanly" {
+    provide { Evaluator.Noop } {
+        assert !bool_value("missing", false, Context.empty())
+        assert str_value("missing", "fallback", Context.empty()) == "fallback"
+        assert int_value("missing", 9i64, Context.empty()) == 9i64
+        assert float_value("missing", 0.5, Context.empty()) == 0.5
+        assert object_value("missing", Value.array(), Context.empty()) == Value.array()
+    }
+
+    let obj_map: Map<str, Value> = Map.new()
+    obj_map.insert("k", .Str("v"))
+    let obj_vars: Map<str, Value> = Map.new()
+    obj_vars.insert("cfg", .Object(obj_map))
+    let int_vars: Map<str, Value> = Map.new()
+    int_vars.insert("n", .Int(99i64))
+    let str_vars: Map<str, Value> = Map.new()
+    str_vars.insert("s", .Str("ok"))
+    let flt_vars: Map<str, Value> = Map.new()
+    flt_vars.insert("f", .Float(3.25))
+
+    let fs = FlagSet.new()
+        .with_flag(Flag.boolean("b", true))
+        .with_flag(Flag.new("s", "s", move str_vars))
+        .with_flag(Flag.new("i", "n", move int_vars))
+        .with_flag(Flag.new("f", "f", move flt_vars))
+        .with_flag(Flag.new("o", "cfg", move obj_vars))
+
+    provide { Evaluator.Memory(move fs) } {
+        assert bool_value("b", false, Context.empty())
+        assert str_value("s", "", Context.empty()) == "ok"
+        assert int_value("i", 0i64, Context.empty()) == 99i64
+        assert float_value("f", 0.0, Context.empty()) == 3.25
+        let ov = object_value("o", Value.object(), Context.empty())
+        assert ov.get_view("k") is .Some(.Str("v"))
+    }
+}

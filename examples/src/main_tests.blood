@@ -1,0 +1,13 @@
+/// Verification tests ensuring every README / showcase example compiles and produces expected output.
+namespace flags_examples
+
+test "example demos execute and produce expected evaluation outputs" {
+    let s1 = demo_basic_openfeature()?
+    assert s1 == "checkout=true reason=TARGETING_MATCH banner=Welcome back, VIP!"
+
+    let s2 = demo_yaml_and_toml()?
+    assert s2 == "retries=5 accent=#33aaff"
+
+    assert demo_service_evaluator()
+    assert provide { std.sys.MemFs } { demo_fs_loader()? }
+}

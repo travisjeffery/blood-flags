@@ -1,0 +1,380 @@
+/// Pure feature-flag evaluation engine implementing OpenFeature evaluation semantics.
+namespace flags
+
+priv fn values_equal(a: Value, b: Value) -> bool {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            .Float(y) => !std.f64.is_nan(y) && x.to_f64() == y,
+            .Null | .Bool(_) | .Str(_) | .Array(_) | .Object(_) => false,
+        },
+        .Float(x) => match b {
+            .Float(y) => !std.f64.is_nan(x) && !std.f64.is_nan(y) && x == y,
+            .Int(y) => !std.f64.is_nan(x) && x == y.to_f64(),
+            .Null | .Bool(_) | .Str(_) | .Array(_) | .Object(_) => false,
+        },
+        .Null | .Bool(_) | .Str(_) | .Array(_) | .Object(_) => a == b,
+    }
+}
+
+priv fn compare_numeric(a: Value, b: Value) -> Option<Ordering> {
+    if a is .Int(x) && b is .Int(y) {
+        return .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal })
+    }
+    let .Some(fx) = a.as_number() else { return .None }
+    let .Some(fy) = b.as_number() else { return .None }
+    if std.f64.is_nan(fx) || std.f64.is_nan(fy) {
+        return .None
+    }
+    .Some(if fx < fy { .Less } else if fx > fy { .Greater } else { .Equal })
+}
+
+priv fn eval_semver_cmp(attr: Value, target: Value) -> Option<Ordering> {
+    let .Str(lhs_str) = attr else { return .None }
+    let .Str(rhs_str) = target else { return .None }
+    let lhs = try { semver.Version.parse(lhs_str)? } catch { semver.Error { .. } => return .None }
+    let rhs = try { semver.Version.parse(rhs_str)? } catch { semver.Error { .. } => return .None }
+    .Some(semver.Version.cmp_precedence(lhs, rhs))
+}
+
+priv fn eval_clause(clause: Clause, context: Context) -> bool {
+    let attr_opt = context.resolve_attribute(clause.attribute)
+    if clause.op is .Exists {
+        return match attr_opt {
+            .Some(v) => !v.is_null(),
+            .None => false,
+        }
+    }
+    let .Some(attr) = attr_opt else { return false }
+    match clause.op {
+        .Equals => values_equal(attr, clause.value),
+        .NotEquals => !values_equal(attr, clause.value),
+        .In => {
+            let .Some(items) = clause.value.as_array() else { return false }
+            for i in 0..items.len() {
+                if values_equal(attr, items[i]) { return true }
+            }
+            false
+        },
+        .Contains => {
+            if attr is .Str(hay) && clause.value is .Str(needle) {
+                return hay.contains(needle)
+            }
+            if attr is .Array(items) {
+                for i in 0..items.len() {
+                    if values_equal(items[i], clause.value) { return true }
+                }
+            }
+            false
+        },
+        .StartsWith => {
+            if attr is .Str(s) && clause.value is .Str(prefix) {
+                s.starts_with(prefix)
+            } else {
+                false
+            }
+        },
+        .EndsWith => {
+            if attr is .Str(s) && clause.value is .Str(suffix) {
+                s.ends_with(suffix)
+            } else {
+                false
+            }
+        },
+        .LessThan => compare_numeric(attr, clause.value) is .Some(.Less),
+        .LessOrEqual => compare_numeric(attr, clause.value) is .Some(.Less | .Equal),
+        .GreaterThan => compare_numeric(attr, clause.value) is .Some(.Greater),
+        .GreaterOrEqual => compare_numeric(attr, clause.value) is .Some(.Greater | .Equal),
+        .SemverEquals => eval_semver_cmp(attr, clause.value) is .Some(.Equal),
+        .SemverLessThan => eval_semver_cmp(attr, clause.value) is .Some(.Less),
+        .SemverLessOrEqual => eval_semver_cmp(attr, clause.value) is .Some(.Less | .Equal),
+        .SemverGreaterThan => eval_semver_cmp(attr, clause.value) is .Some(.Greater),
+        .SemverGreaterOrEqual => eval_semver_cmp(attr, clause.value) is .Some(.Greater | .Equal),
+        .SemverMatches => {
+            let .Str(ver_str) = attr else { return false }
+            let .Str(req_str) = clause.value else { return false }
+            let ver = try { semver.Version.parse(ver_str)? } catch { semver.Error { .. } => return false }
+            let req = try { semver.VersionReq.parse(req_str)? } catch { semver.Error { .. } => return false }
+            req.matches(ver)
+        },
+        .Exists => !attr.is_null(),
+    }
+}
+
+priv fn eval_segment(fs: FlagSet, seg_key: str, context: Context, depth: u64) -> bool {
+    if depth > MAX_EVAL_DEPTH { return false }
+    let .Some(seg) = fs.segments.get_view(seg_key) else { return false }
+    if context.targeting_key is .Some(tk) {
+        if seg.excluded.contains(tk) { return false }
+        if seg.included.contains(tk) { return true }
+    }
+    match seg.predicate {
+        .Some(pred) => eval_predicate(fs, pred, context, depth + 1u64),
+        .None => false,
+    }
+}
+
+priv fn eval_predicate(fs: FlagSet, pred: Predicate, context: Context, depth: u64) -> bool {
+    if depth > MAX_EVAL_DEPTH { return false }
+    match pred {
+        .Clause(c) => eval_clause(c, context),
+        .Segment(seg_key) => eval_segment(fs, seg_key, context, depth + 1u64),
+        .All(children) => {
+            for child in children {
+                if !eval_predicate(fs, child, context, depth + 1u64) { return false }
+            }
+            true
+        },
+        .Any(children) => {
+            for child in children {
+                if eval_predicate(fs, child, context, depth + 1u64) { return true }
+            }
+            false
+        },
+        .Not(inner) => !eval_predicate(fs, inner.view(), context, depth + 1u64),
+    }
+}
+
+priv fn resolve_bucket_subject(rollout: Rollout, context: Context) -> Option<str> {
+    match rollout.bucket_by {
+        .Some(attr_name) => {
+            let .Some(val) = context.resolve_attribute(attr_name) else { return .None }
+            match val {
+                .Str(s) => if s.is_empty() { .None } else { .Some(s.clone()) },
+                .Int(n) => {
+                    let s: str = ""
+                    s.push_i64(n)
+                    .Some(s)
+                },
+                .Bool(b) => .Some(if b { "true" } else { "false" }),
+                .Null | .Float(_) | .Array(_) | .Object(_) => .None,
+            }
+        },
+        .None => match context.targeting_key {
+            .Some(tk) => if tk.is_empty() { .None } else { .Some(tk.clone()) },
+            .None => .None,
+        },
+    }
+}
+
+/// Evaluates `rollout` for `flag_key` and `context`, returning the selected bucket variant
+/// (or `.None` when the subject falls past the cumulative weights of a partial rollout).
+/// Fails with `Error` (`Error.Kind.TargetingKeyMissing`) if the required targeting or bucket-by key is missing.
+pub fn select_rollout_variant(flag_key: str, rollout: Rollout, context: Context) -> Option<str> fails { Error } {
+    let .Some(subject) = resolve_bucket_subject(rollout, context) else {
+        let missing_what = match rollout.bucket_by {
+            .Some(attr) => "missing or empty bucket_by attribute '$attr'",
+            .None => "missing or empty targeting_key for rollout",
+        }
+        fail Error {
+            kind: .TargetingKeyMissing,
+            message: missing_what,
+            flag_key: .Some(flag_key.clone()),
+        }
+    }
+    let salt = match rollout.salt {
+        .Some(s) => s.clone(),
+        .None => flag_key.clone(),
+    }
+    let bucket: u64 = bucket_key(salt, subject).to_u64()
+    let cumulative: u64 = 0u64
+    for b in rollout.buckets {
+        cumulative += b.weight.to_u64()
+        if bucket < cumulative {
+            return .Some(b.variant.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_variant(flag: Flag, move variant_name: str, reason: Reason, move fallback: Value) -> Details<Value> {
+    let .Some(v) = flag.variants.get_view(variant_name) else {
+        return Details.err(
+            flag.key.clone(),
+            move fallback,
+            .General,
+            "variant '$variant_name' not found on flag '${flag.key}'",
+        )
+    }
+    Details.ok(flag.key.clone(), v.to_owned(), .Some(variant_name), reason)
+}
+
+/// Evaluates flag `key` in `flag_set` against `context`, returning full OpenFeature `Details<Value>`.
+/// Never fails; missing flags, missing rollout targeting keys, and broken variant references are
+/// reported via `Details.reason == .Error` and `Details.error_code` while returning `default_value`.
+pub fn evaluate_value(
+    flag_set: FlagSet,
+    key: str,
+    move default_value: Value,
+    context: Context,
+) -> Details<Value> {
+    let .Some(flag) = flag_set.flags.get_view(key) else {
+        return Details.err(key, move default_value, .FlagNotFound, "flag '$key' not found")
+    }
+
+    if flag.state is .Disabled {
+        return match flag.disabled_variant {
+            .Some(dv) => resolve_variant(flag, dv.clone(), .Disabled, move default_value),
+            .None => Details.ok(key, move default_value, .None, .Disabled),
+        }
+    }
+
+    if flag.rules.is_empty() {
+        return resolve_variant(flag, flag.default_variant.clone(), .Static, move default_value)
+    }
+
+    for rule in flag.rules {
+        if eval_predicate(flag_set, rule.predicate, context, 0u64) {
+            return match rule.allocation {
+                .Variant(vname) => resolve_variant(flag, vname.clone(), .TargetingMatch, move default_value),
+                .Rollout(rollout) => {
+                    let chosen = try { select_rollout_variant(flag.key, rollout, context)? } catch {
+                        Error { message, .. } => {
+                            return Details.err(flag.key, move default_value, .TargetingKeyMissing, message)
+                        }
+                    }
+                    match chosen {
+                        .Some(vname) => resolve_variant(flag, move vname, .Split, move default_value),
+                        .None => resolve_variant(flag, flag.default_variant.clone(), .Default, move default_value),
+                    }
+                },
+            }
+        }
+    }
+
+    resolve_variant(flag, flag.default_variant.clone(), .Default, move default_value)
+}
+
+/// Strict variant of `evaluate_value` that raises a typed `flags.Error` instead of returning
+/// `Details` with `Reason.Error`.
+pub fn evaluate_strict(flag_set: FlagSet, key: str, context: Context) -> Details<Value> fails { Error } {
+    let details = evaluate_value(flag_set, key, .Null, context)
+    if details.error_code is .Some(code) {
+        let msg = details.error_message ?? "flag evaluation failed"
+        fail Error {
+            kind: Error.kind_from_code(code),
+            message: msg,
+            flag_key: .Some(key.clone()),
+        }
+    }
+    details
+}
+
+/// Evaluates flag `key` as a `bool`, returning `default_value` with `ErrorCode.TypeMismatch` if the
+/// resolved variant is not a `Value.Bool`.
+pub fn evaluate_bool(flag_set: FlagSet, key: str, default_value: bool, context: Context) -> Details<bool> {
+    let raw = evaluate_value(flag_set, key, .Bool(default_value), context)
+    if raw.error_code is .Some(code) {
+        return Details {
+            flag_key: raw.flag_key,
+            value: default_value,
+            variant: .None,
+            reason: .Error,
+            error_code: .Some(code),
+            error_message: raw.error_message,
+        }
+    }
+    match raw.value.as_bool() {
+        .Some(b) => Details.ok(raw.flag_key, b, raw.variant, raw.reason),
+        .None => {
+            let kind = raw.value.kind()
+            Details.err(raw.flag_key, default_value, .TypeMismatch, "expected Bool flag, got $kind")
+        },
+    }
+}
+
+/// Evaluates flag `key` as a `str`, returning `default_value` with `ErrorCode.TypeMismatch` if the
+/// resolved variant is not a `Value.Str`.
+pub fn evaluate_str(flag_set: FlagSet, key: str, default_value: str, context: Context) -> Details<str> {
+    let raw = evaluate_value(flag_set, key, .Str(default_value.clone()), context)
+    if raw.error_code is .Some(code) {
+        return Details {
+            flag_key: raw.flag_key,
+            value: default_value.clone(),
+            variant: .None,
+            reason: .Error,
+            error_code: .Some(code),
+            error_message: raw.error_message,
+        }
+    }
+    match raw.value.as_str() {
+        .Some(s) => Details.ok(raw.flag_key, s.to_owned(), raw.variant, raw.reason),
+        .None => {
+            let kind = raw.value.kind()
+            Details.err(raw.flag_key, default_value.clone(), .TypeMismatch, "expected Str flag, got $kind")
+        },
+    }
+}
+
+/// Evaluates flag `key` as an `i64`, returning `default_value` with `ErrorCode.TypeMismatch` if the
+/// resolved variant is not a `Value.Int`.
+pub fn evaluate_int(flag_set: FlagSet, key: str, default_value: i64, context: Context) -> Details<i64> {
+    let raw = evaluate_value(flag_set, key, .Int(default_value), context)
+    if raw.error_code is .Some(code) {
+        return Details {
+            flag_key: raw.flag_key,
+            value: default_value,
+            variant: .None,
+            reason: .Error,
+            error_code: .Some(code),
+            error_message: raw.error_message,
+        }
+    }
+    match raw.value.as_i64() {
+        .Some(n) => Details.ok(raw.flag_key, n, raw.variant, raw.reason),
+        .None => {
+            let kind = raw.value.kind()
+            Details.err(raw.flag_key, default_value, .TypeMismatch, "expected Int flag, got $kind")
+        },
+    }
+}
+
+/// Evaluates flag `key` as an `f64` (accepting `Value.Float` or widening `Value.Int`), returning
+/// `default_value` with `ErrorCode.TypeMismatch` for non-numeric variants.
+pub fn evaluate_float(flag_set: FlagSet, key: str, default_value: f64, context: Context) -> Details<f64> {
+    let raw = evaluate_value(flag_set, key, .Float(default_value), context)
+    if raw.error_code is .Some(code) {
+        return Details {
+            flag_key: raw.flag_key,
+            value: default_value,
+            variant: .None,
+            reason: .Error,
+            error_code: .Some(code),
+            error_message: raw.error_message,
+        }
+    }
+    match raw.value.as_number() {
+        .Some(f) => Details.ok(raw.flag_key, f, raw.variant, raw.reason),
+        .None => {
+            let kind = raw.value.kind()
+            Details.err(raw.flag_key, default_value, .TypeMismatch, "expected Float/Int flag, got $kind")
+        },
+    }
+}
+
+/// Evaluates flag `key` as a structured value (`Value.Object` or `Value.Array`), returning
+/// `default_value` with `ErrorCode.TypeMismatch` if the resolved variant is a scalar or `Null`.
+pub fn evaluate_object(
+    flag_set: FlagSet,
+    key: str,
+    move default_value: Value,
+    context: Context,
+) -> Details<Value> {
+    let raw = evaluate_value(flag_set, key, default_value.clone(), context)
+    if raw.error_code is .Some(code) {
+        return Details {
+            flag_key: raw.flag_key,
+            value: default_value,
+            variant: .None,
+            reason: .Error,
+            error_code: .Some(code),
+            error_message: raw.error_message,
+        }
+    }
+    if raw.value is .Object(_) | .Array(_) {
+        Details.ok(raw.flag_key, raw.value, raw.variant, raw.reason)
+    } else {
+        let kind = raw.value.kind()
+        Details.err(raw.flag_key, move default_value, .TypeMismatch, "expected Object/Array flag, got $kind")
+    }
+}

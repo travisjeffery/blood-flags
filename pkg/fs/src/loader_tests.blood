@@ -1,0 +1,63 @@
+/// Tests for `flags.fs` filesystem loaders using both in-memory `MemFs` and `TempDir`.
+namespace flags.fs
+
+test "detect_format recognizes json, yaml, yml, and toml extensions and rejects unknown ones" {
+    assert detect_format("flags.json")? == .Json
+    assert detect_format("/etc/app/FLAGS.JSON")? == .Json
+    assert detect_format("flags.yaml")? == .Yaml
+    assert detect_format("flags.yml")? == .Yaml
+    assert detect_format("flags.toml")? == .Toml
+    assert (try detect_format("flags.ini")) is .Err(flags.Error { kind: .Parse, .. })
+}
+
+test "load_file and load_provider load JSON, YAML, and TOML from MemFs" {
+    let json_bytes = std.bytes.of_str(
+        "{\"flags\":{\"f\":{\"variants\":{\"on\":true,\"off\":false},\"default_variant\":\"on\"}}}",
+    )
+    let yaml_bytes = std.bytes.of_str(
+        "flags:\n  banner:\n    variants:\n      hi: \"welcome\"\n    default_variant: hi\n",
+    )
+    let toml_bytes = std.bytes.of_str(
+        "[flags.limit]\ndefault_variant = \"std\"\n[flags.limit.variants]\nstd = 25\n",
+    )
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.write("/cfg/flags.json", json_bytes)?
+        std.sys.Fs.write("/cfg/flags.yaml", yaml_bytes)?
+        std.sys.Fs.write("/cfg/flags.toml", toml_bytes)?
+
+        let p_json = load_provider("/cfg/flags.json")?
+        let c_json = flags.Client.new(move p_json)
+        assert c_json.bool_value("f", false, flags.Context.empty())
+
+        let fs_yaml = load_file("/cfg/flags.yaml")?
+        assert flags.evaluate_str(fs_yaml, "banner", "", flags.Context.empty()).value == "welcome"
+
+        let fs_toml = load_file("/cfg/flags.toml")?
+        assert flags.evaluate_int(fs_toml, "limit", 0i64, flags.Context.empty()).value == 25i64
+
+        // Missing file fails with std.sys.IoError.
+        let miss = try { let _ = load_file("/cfg/missing.json")?; false } catch {
+            std.sys.IoError { .. } => true
+            flags.Error { .. } => false
+        }
+        assert miss
+    }
+}
+
+test "load_with_format reads real file from TempDir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-flags-fs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let path = dir.join("config.dat")?
+        std.sys.Fs.write(
+            path,
+            std.bytes.of_str("{\"flags\":{\"ready\":{\"variants\":{\"ok\":true},\"default_variant\":\"ok\"}}}"),
+        )?
+
+        let fs = load_with_format(path, .Json)?
+        assert flags.evaluate_bool(fs, "ready", false, flags.Context.empty()).value
+    }
+}

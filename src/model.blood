@@ -1,0 +1,537 @@
+/// Flag definitions, targeting predicates, segments, percentage rollouts, and semantic validation.
+namespace flags
+
+/// Maximum nesting depth for predicates and segment references during validation and evaluation.
+pub const MAX_EVAL_DEPTH: u64 = 32u64
+
+/// Whether a flag is actively evaluated or short-circuited to its disabled variant.
+@derive(Copy, Eq, Hash, Show)
+pub enum FlagState {
+    /// Flag is enabled and evaluates targeting rules and default variant.
+    Enabled
+    /// Flag is disabled and serves `disabled_variant` (or caller fallback) with `Reason.Disabled`.
+    Disabled
+}
+
+/// Comparison operator for a single targeting `Clause`.
+@derive(Copy, Eq, Hash, Show)
+pub enum MatchOp {
+    /// Strict value equality (numeric Int/Float values also compare equal numerically).
+    Equals
+    /// Negation of `Equals`.
+    NotEquals
+    /// Context attribute matches any element in a `Value.Array` target list.
+    In
+    /// String attribute contains target substring, or array attribute contains target value.
+    Contains
+    /// String attribute starts with target string prefix.
+    StartsWith
+    /// String attribute ends with target string suffix.
+    EndsWith
+    /// Numeric `<` comparison (works across `Int` and `Float`).
+    LessThan
+    /// Numeric `<=` comparison (works across `Int` and `Float`).
+    LessOrEqual
+    /// Numeric `>` comparison (works across `Int` and `Float`).
+    GreaterThan
+    /// Numeric `>=` comparison (works across `Int` and `Float`).
+    GreaterOrEqual
+    /// SemVer 2.0.0 precedence equality (ignores build metadata).
+    SemverEquals
+    /// SemVer 2.0.0 precedence `<`.
+    SemverLessThan
+    /// SemVer 2.0.0 precedence `<=`.
+    SemverLessOrEqual
+    /// SemVer 2.0.0 precedence `>`.
+    SemverGreaterThan
+    /// SemVer 2.0.0 precedence `>=`.
+    SemverGreaterOrEqual
+    /// SemVer Cargo-dialect requirement match (for example `">=1.2.0, <2.0.0"` or `"^1.3"`).
+    SemverMatches
+    /// Context attribute is present and not `Value.Null`.
+    Exists
+}
+
+/// A single attribute matcher evaluated against an evaluation `Context`.
+@derive(Eq, Show)
+pub struct Clause {
+    /// Context attribute name or dot-separated path (for example `"email"` or `"user.tier"`).
+    pub attribute: str
+    /// Operator applied between the attribute value and `value`.
+    pub op: MatchOp
+    /// Target value for comparison (`Value.Null` for `MatchOp.Exists`).
+    pub value: Value = Value.Null
+}
+
+/// Composable boolean targeting expression supporting AND (`All`), OR (`Any`), NOT (`Not`),
+/// attribute clauses, and reusable segment references.
+@derive(Eq)
+pub enum Predicate {
+    /// Leaf attribute matcher.
+    Clause(Clause)
+    /// Reference to a named `Segment` in the enclosing `FlagSet`.
+    Segment(str)
+    /// Conjunction: matches iff every child predicate matches (empty matches `true`).
+    All(Vec<Predicate>)
+    /// Disjunction: matches iff at least one child predicate matches (empty matches `false`).
+    Any(Vec<Predicate>)
+    /// Logical negation of a child predicate.
+    Not(Box<Predicate>)
+}
+
+/// Builds a `Predicate.Clause` with `attribute`, `op`, and `value`.
+pub fn Predicate.clause(attribute: str, op: MatchOp, move value: Value) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op, value })
+}
+
+/// Builds an equality predicate (`attribute == value`).
+pub fn Predicate.equals(attribute: str, move value: Value) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .Equals, value })
+}
+
+/// Builds a non-equality predicate (`attribute != value`).
+pub fn Predicate.not_equals(attribute: str, move value: Value) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .NotEquals, value })
+}
+
+/// Builds a membership predicate (`attribute in values`).
+pub fn Predicate.is_in(attribute: str, move values: Vec<Value>) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .In, value: .Array(values) })
+}
+
+/// Builds a `Contains` predicate.
+pub fn Predicate.contains(attribute: str, move value: Value) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .Contains, value })
+}
+
+/// Builds a string `StartsWith` predicate.
+pub fn Predicate.starts_with(attribute: str, prefix: str) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .StartsWith, value: .Str(prefix.clone()) })
+}
+
+/// Builds a string `EndsWith` predicate.
+pub fn Predicate.ends_with(attribute: str, suffix: str) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .EndsWith, value: .Str(suffix.clone()) })
+}
+
+/// Builds a numeric `<` predicate.
+pub fn Predicate.less_than(attribute: str, move value: Value) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .LessThan, value })
+}
+
+/// Builds a numeric `<=` predicate.
+pub fn Predicate.less_or_equal(attribute: str, move value: Value) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .LessOrEqual, value })
+}
+
+/// Builds a numeric `>` predicate.
+pub fn Predicate.greater_than(attribute: str, move value: Value) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .GreaterThan, value })
+}
+
+/// Builds a numeric `>=` predicate.
+pub fn Predicate.greater_or_equal(attribute: str, move value: Value) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .GreaterOrEqual, value })
+}
+
+/// Builds a SemVer requirement predicate (Cargo dialect, e.g. `">=1.2.0, <2.0.0"`).
+pub fn Predicate.semver_matches(attribute: str, req: str) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .SemverMatches, value: .Str(req.clone()) })
+}
+
+/// Builds an attribute existence predicate (present and non-null).
+pub fn Predicate.exists(attribute: str) -> Predicate {
+    .Clause(Clause { attribute: attribute.clone(), op: .Exists, value: .Null })
+}
+
+/// Builds a segment reference predicate.
+pub fn Predicate.segment(key: str) -> Predicate {
+    .Segment(key.clone())
+}
+
+/// Builds an AND conjunction over `predicates`.
+pub fn Predicate.all(move predicates: Vec<Predicate>) -> Predicate {
+    .All(predicates)
+}
+
+/// Builds an OR disjunction over `predicates`.
+pub fn Predicate.any(move predicates: Vec<Predicate>) -> Predicate {
+    .Any(predicates)
+}
+
+/// Builds a NOT negation over `predicate`.
+pub fn Predicate.negate(move predicate: Predicate) -> Predicate {
+    .Not(Box.new(move predicate))
+}
+
+/// One weighted variant bucket in a percentage rollout (`weight` in basis points, `0..=10_000`).
+@derive(Eq, Show)
+pub struct Bucket {
+    /// Variant name served when the subject falls into this bucket.
+    pub variant: str
+    /// Weight in basis points (`0..=10_000`, where `10_000` is 100.00%).
+    pub weight: u32
+}
+
+/// Deterministic percentage rollout dividing subjects across weighted variants in basis points.
+@derive(Eq, Show)
+pub struct Rollout {
+    /// Optional context attribute name used for bucketing instead of `Context.targeting_key`.
+    pub bucket_by: Option<str> = .None
+    /// Optional salt replacing the flag key in the bucket hash.
+    pub salt: Option<str> = .None
+    /// Ordered variant buckets whose cumulative weights must not exceed `BASIS_POINTS_TOTAL` (`10_000`).
+    pub buckets: Vec<Bucket>
+}
+
+/// Creates a rollout over `buckets` using `Context.targeting_key` and the flag key as salt.
+pub fn Rollout.new(move buckets: Vec<Bucket>) -> Rollout {
+    Rollout { bucket_by: .None, salt: .None, buckets }
+}
+
+/// Returns `rollout` configured to bucket by context attribute `attribute`.
+pub fn Rollout.with_bucket_by(move rollout: Rollout, attribute: str) -> Rollout {
+    Rollout { bucket_by: .Some(attribute.clone()), ..rollout }
+}
+
+/// Returns `rollout` configured with a custom hash `salt`.
+pub fn Rollout.with_salt(move rollout: Rollout, salt: str) -> Rollout {
+    Rollout { salt: .Some(salt.clone()), ..rollout }
+}
+
+/// What a matched targeting rule serves: either a fixed variant or a deterministic percentage rollout.
+@derive(Eq, Show)
+pub enum Allocation {
+    /// Serve the named variant directly (`Reason.TargetingMatch`).
+    Variant(str)
+    /// Distribute matching subjects across variants using basis-point bucketing (`Reason.Split`).
+    Rollout(Rollout)
+}
+
+/// One ordered targeting rule inside a `Flag`. The first matching rule wins.
+@derive(Eq)
+pub struct Rule {
+    /// Optional human-readable label for debugging and documentation.
+    pub name: str = ""
+    /// Targeting predicate tested against the evaluation context.
+    pub predicate: Predicate
+    /// Variant or percentage rollout served when `predicate` matches.
+    pub allocation: Allocation
+}
+
+/// Reusable named audience definition referenced by `Predicate.Segment(key)`.
+///
+/// Evaluation order: `excluded` keys never match; `included` keys always match; otherwise
+/// `predicate` (when `.Some`) is evaluated against the context.
+@derive(Eq)
+pub struct Segment {
+    /// Unique segment identifier referenced by targeting rules.
+    pub key: str
+    /// Targeting keys explicitly included in this segment.
+    pub included: Vec<str> = []
+    /// Targeting keys explicitly excluded from this segment (takes precedence over `included` and `predicate`).
+    pub excluded: Vec<str> = []
+    /// Optional predicate defining dynamic membership.
+    pub predicate: Option<Predicate> = .None
+}
+
+/// Creates an empty `Segment` with `key`.
+pub fn Segment.new(key: str) -> Segment {
+    Segment { key: key.clone(), included: [], excluded: [], predicate: .None }
+}
+
+/// Returns `seg` with `targeting_key` added to `included`.
+pub fn Segment.with_included(move seg: Segment, targeting_key: str) -> Segment {
+    seg.included.push(targeting_key.clone())
+    seg
+}
+
+/// Returns `seg` with `targeting_key` added to `excluded`.
+pub fn Segment.with_excluded(move seg: Segment, targeting_key: str) -> Segment {
+    seg.excluded.push(targeting_key.clone())
+    seg
+}
+
+/// Returns `seg` with its membership `predicate` set.
+pub fn Segment.with_predicate(move seg: Segment, move predicate: Predicate) -> Segment {
+    Segment { predicate: .Some(predicate), ..seg }
+}
+
+/// Complete definition of a single feature flag.
+pub struct Flag {
+    /// Unique flag identifier.
+    pub key: str
+    /// Whether the flag is `FlagState.Enabled` or `FlagState.Disabled`.
+    pub state: FlagState = .Enabled
+    /// Named variants mapping variant name to its typed `Value`.
+    pub variants: Map<str, Value>
+    /// Variant served when enabled and no targeting rule matches.
+    pub default_variant: str
+    /// Optional variant served when `state` is `FlagState.Disabled`.
+    pub disabled_variant: Option<str> = .None
+    /// Ordered targeting rules evaluated top to bottom; the first matching rule wins.
+    pub rules: Vec<Rule> = []
+}
+
+/// Creates an enabled `Flag` with `key`, `default_variant`, and `variants`.
+pub fn Flag.new(key: str, default_variant: str, move variants: Map<str, Value>) -> Flag {
+    Flag {
+        key: key.clone(),
+        state: .Enabled,
+        variants,
+        default_variant: default_variant.clone(),
+        disabled_variant: .None,
+        rules: [],
+    }
+}
+
+/// Convenience constructor for a standard boolean flag with `"on"` (`true`) and `"off"` (`false`)
+/// variants, `default_on` selecting the default variant, and `"off"` as its disabled variant.
+pub fn Flag.boolean(key: str, default_on: bool) -> Flag {
+    let variants: Map<str, Value> = Map.new()
+    variants.insert("on", .Bool(true))
+    variants.insert("off", .Bool(false))
+    Flag {
+        key: key.clone(),
+        state: .Enabled,
+        variants,
+        default_variant: if default_on { "on" } else { "off" },
+        disabled_variant: .Some("off"),
+        rules: [],
+    }
+}
+
+/// Returns `flag` with its `state` updated.
+pub fn Flag.with_state(move flag: Flag, state: FlagState) -> Flag {
+    Flag { state, ..flag }
+}
+
+/// Returns `flag` with variant `name -> value` inserted.
+pub fn Flag.with_variant(move flag: Flag, name: str, move value: Value) -> Flag {
+    flag.variants.insert(name.clone(), move value)
+    flag
+}
+
+/// Returns `flag` with `disabled_variant` set to `name`.
+pub fn Flag.with_disabled_variant(move flag: Flag, name: str) -> Flag {
+    Flag { disabled_variant: .Some(name.clone()), ..flag }
+}
+
+/// Returns `flag` with `rule` appended to its targeting rules.
+pub fn Flag.with_rule(move flag: Flag, move rule: Rule) -> Flag {
+    flag.rules.push(move rule)
+    flag
+}
+
+/// Self-contained collection of feature flags and reusable segments.
+pub struct FlagSet {
+    /// Flags keyed by `Flag.key`.
+    pub flags: Map<str, Flag> = Map.new()
+    /// Reusable segments keyed by `Segment.key`.
+    pub segments: Map<str, Segment> = Map.new()
+}
+
+/// Creates an empty `FlagSet`.
+pub fn FlagSet.new() -> FlagSet {
+    FlagSet { flags: Map.new(), segments: Map.new() }
+}
+
+/// Creates a `FlagSet` from a map of flags with no segments.
+pub fn FlagSet.from_flags(move flags: Map<str, Flag>) -> FlagSet {
+    FlagSet { flags, segments: Map.new() }
+}
+
+/// Returns the number of flags stored in `fs`.
+pub fn FlagSet.len(fs: FlagSet) -> u64 {
+    fs.flags.len()
+}
+
+/// True when `fs` contains no flags.
+pub fn FlagSet.is_empty(fs: FlagSet) -> bool {
+    fs.flags.is_empty()
+}
+
+/// Inserts or replaces a `Flag` in `fs` under `flag.key`.
+pub fn FlagSet.insert_flag(mut fs: FlagSet, move flag: Flag) {
+    let k = flag.key.clone()
+    fs.flags.insert(k, move flag)
+}
+
+/// Inserts or replaces a `Segment` in `fs` under `segment.key`.
+pub fn FlagSet.insert_segment(mut fs: FlagSet, move segment: Segment) {
+    let k = segment.key.clone()
+    fs.segments.insert(k, move segment)
+}
+
+/// Fluent builder inserting `flag` into `fs`.
+pub fn FlagSet.with_flag(move fs: FlagSet, move flag: Flag) -> FlagSet {
+    fs.insert_flag(move flag)
+    fs
+}
+
+/// Fluent builder inserting `segment` into `fs`.
+pub fn FlagSet.with_segment(move fs: FlagSet, move segment: Segment) -> FlagSet {
+    fs.insert_segment(move segment)
+    fs
+}
+
+/// Removes and returns the flag with `key` when present.
+pub fn FlagSet.remove_flag(mut fs: FlagSet, key: str) -> Option<Flag> {
+    fs.flags.remove(key)
+}
+
+/// Borrows the flag with `key` when present.
+pub fn FlagSet.get_flag_view(fs: FlagSet, key: str) -> Option<view Flag> {
+    fs.flags.get_view(key)
+}
+
+/// Borrows the segment with `key` when present.
+pub fn FlagSet.get_segment_view(fs: FlagSet, key: str) -> Option<view Segment> {
+    fs.segments.get_view(key)
+}
+
+priv fn validate_clause(clause: Clause, flag_key: Option<str>) fails { Error } {
+    if clause.attribute.is_empty() {
+        fail Error.validation("clause attribute must not be empty", flag_key)
+    }
+    match clause.op {
+        .In => {
+            if !(clause.value is .Array(_)) {
+                fail Error.validation("`in` clause requires an array target value", flag_key)
+            }
+        },
+        .StartsWith | .EndsWith => {
+            if !(clause.value is .Str(_)) {
+                fail Error.validation("string prefix/suffix clause requires a string target value", flag_key)
+            }
+        },
+        .LessThan | .LessOrEqual | .GreaterThan | .GreaterOrEqual => {
+            if clause.value.as_number() is .None {
+                fail Error.validation("numeric comparison clause requires a numeric target value", flag_key)
+            }
+        },
+        .SemverEquals | .SemverLessThan | .SemverLessOrEqual | .SemverGreaterThan | .SemverGreaterOrEqual => {
+            let .Str(s) = clause.value else {
+                fail Error.validation("semver comparison clause requires a string version", flag_key)
+            }
+            let _ = try { semver.Version.parse(s)? } catch {
+                semver.Error { .. } => fail Error.validation("invalid semver version '$s' in clause", flag_key)
+            }
+        },
+        .SemverMatches => {
+            let .Str(s) = clause.value else {
+                fail Error.validation("semver_matches clause requires a string VersionReq", flag_key)
+            }
+            let _ = try { semver.VersionReq.parse(s)? } catch {
+                semver.Error { .. } => fail Error.validation("invalid semver requirement '$s' in clause", flag_key)
+            }
+        },
+        .Equals | .NotEquals | .Contains | .Exists => {},
+    }
+}
+
+priv fn validate_predicate(
+    fs: FlagSet,
+    pred: Predicate,
+    flag_key: Option<str>,
+    mut visiting: Vec<str>,
+    depth: u64,
+) fails { Error } {
+    if depth > MAX_EVAL_DEPTH {
+        fail Error.validation("predicate nesting exceeds maximum depth ($MAX_EVAL_DEPTH)", flag_key)
+    }
+    match pred {
+        .Clause(c) => validate_clause(c, flag_key)?,
+        .Segment(seg_key) => {
+            if visiting.contains(seg_key) {
+                fail Error.validation("cyclic segment reference '$seg_key'", flag_key)
+            }
+            let .Some(seg) = fs.segments.get_view(seg_key) else {
+                fail Error.validation("unknown segment '$seg_key'", flag_key)
+            }
+            if seg.predicate is .Some(sp) {
+                let saved = visiting.len()
+                visiting.push(seg_key.clone())
+                let res = try validate_predicate(fs, sp, flag_key, mut visiting, depth + 1u64)
+                visiting.truncate(saved)
+                res?
+            }
+        },
+        .All(children) => {
+            for child in children {
+                validate_predicate(fs, child, flag_key, mut visiting, depth + 1u64)?
+            }
+        },
+        .Any(children) => {
+            for child in children {
+                validate_predicate(fs, child, flag_key, mut visiting, depth + 1u64)?
+            }
+        },
+        .Not(inner) => {
+            validate_predicate(fs, inner.view(), flag_key, mut visiting, depth + 1u64)?
+        },
+    }
+}
+
+priv fn validate_rollout(flag: Flag, rollout: Rollout) fails { Error } {
+    if rollout.buckets.is_empty() {
+        fail Error.validation("rollout must define at least one bucket", .Some(flag.key.clone()))
+    }
+    let total: u64 = 0u64
+    for b in rollout.buckets {
+        if !flag.variants.contains(b.variant) {
+            fail Error.validation("rollout references unknown variant '${b.variant}'", .Some(flag.key.clone()))
+        }
+        total += b.weight.to_u64()
+        if total > BASIS_POINTS_TOTAL.to_u64() {
+            fail Error.validation("rollout bucket weights exceed $BASIS_POINTS_TOTAL basis points", .Some(flag.key.clone()))
+        }
+    }
+}
+
+/// Validates every flag and segment in `fs`:
+/// - non-empty keys and at least one variant per flag;
+/// - `default_variant`, `disabled_variant`, and every rule/rollout variant exists in `flag.variants`;
+/// - rollout weights sum to `<= BASIS_POINTS_TOTAL` (`10_000`);
+/// - all referenced segments exist and contain no cycles;
+/// - numeric and SemVer clauses carry valid target literals.
+pub fn FlagSet.validate(fs: FlagSet) fails { Error } {
+    let visiting: Vec<str> = []
+    for seg_key in fs.segments.keys_view() {
+        let .Some(seg) = fs.segments.get_view(seg_key) else { continue }
+        if seg.key.is_empty() {
+            fail Error.validation("segment key must not be empty", .None)
+        }
+        if seg.predicate is .Some(sp) {
+            visiting.clear()
+            visiting.push(seg_key.clone())
+            validate_predicate(fs, sp, .None, mut visiting, 0u64)?
+        }
+    }
+    for fk in fs.flags.keys_view() {
+        let .Some(flag) = fs.flags.get_view(fk) else { continue }
+        if flag.key.is_empty() {
+            fail Error.validation("flag key must not be empty", .None)
+        }
+        if !flag.variants.contains(flag.default_variant) {
+            fail Error.validation("default variant '${flag.default_variant}' not found in flag variants", .Some(flag.key.clone()))
+        }
+        if flag.disabled_variant is .Some(dv) {
+            if !flag.variants.contains(dv) {
+                fail Error.validation("disabled variant '$dv' not found in flag variants", .Some(flag.key.clone()))
+            }
+        }
+        for rule in flag.rules {
+            visiting.clear()
+            validate_predicate(fs, rule.predicate, .Some(flag.key.clone()), mut visiting, 0u64)?
+            match rule.allocation {
+                .Variant(v) => {
+                    if !flag.variants.contains(v) {
+                        fail Error.validation("rule references unknown variant '$v'", .Some(flag.key.clone()))
+                    }
+                },
+                .Rollout(rollout) => validate_rollout(flag, rollout)?,
+            }
+        }
+    }
+}

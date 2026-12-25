@@ -1,0 +1,13 @@
+/// `blood-flags-examples`: runnable examples for `blood-flags` and `blood-flags.fs`.
+Package {
+    name: "blood-flags-examples"
+    version: "0.1.0"
+    src: "src"
+    entry: "flags_examples.main"
+    caps: [.Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "blood-flags", caps: [] }
+        Dep { name: "blood-flags.fs", caps: [.Fs] }
+    ]
+}

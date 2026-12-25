@@ -1,0 +1,226 @@
+/// Unit and validation tests for JSON, YAML, and TOML flag-definition parsers.
+namespace flags
+
+test "JSON, YAML, and TOML documents parse to equivalent evaluations" {
+    let json_doc = """
+        {
+          "segments": {
+            "staff": {
+              "included": ["alice"],
+              "when": { "attribute": "email", "op": "endsWith", "value": "@corp.dev" }
+            }
+          },
+          "flags": {
+            "search-v2": {
+              "state": "ENABLED",
+              "variants": { "on": true, "off": false },
+              "defaultVariant": "off",
+              "disabledVariant": "off",
+              "rules": [
+                { "name": "staff-only", "when": { "segment": "staff" }, "variant": "on" },
+                {
+                  "name": "rollout",
+                  "when": { "attribute": "version", "op": "semverMatches", "value": ">=1.2.0" },
+                  "rollout": { "bucketBy": "account_id", "weights": { "on": 10000 } }
+                }
+              ]
+            },
+            "killed": {
+              "enabled": false,
+              "variants": { "a": "yes", "b": "no" },
+              "default_variant": "a",
+              "disabled_variant": "b"
+            }
+          }
+        }
+        """
+
+    let yaml_doc = """
+        segments:
+          staff:
+            included:
+              - alice
+            when:
+              attribute: email
+              op: ends_with
+              value: "@corp.dev"
+        flags:
+          search-v2:
+            state: ENABLED
+            variants:
+              "on": true
+              "off": false
+            default_variant: "off"
+            disabled_variant: "off"
+            rules:
+              - name: staff-only
+                when:
+                  segment: staff
+                variant: "on"
+              - name: rollout
+                when:
+                  attribute: version
+                  op: semver_matches
+                  value: ">=1.2.0"
+                rollout:
+                  bucket_by: account_id
+                  buckets:
+                    - variant: "on"
+                      weight: 10000
+          killed:
+            enabled: false
+            variants:
+              a: yes
+              b: no
+            default_variant: a
+            disabled_variant: b
+        """
+
+    let toml_doc = """
+        [segments.staff]
+        included = ["alice"]
+        [segments.staff.when]
+        attribute = "email"
+        op = "ends_with"
+        value = "@corp.dev"
+
+        [flags.search-v2]
+        state = "ENABLED"
+        default_variant = "off"
+        disabled_variant = "off"
+        [flags.search-v2.variants]
+        on = true
+        off = false
+
+        [[flags.search-v2.rules]]
+        name = "staff-only"
+        variant = "on"
+        [flags.search-v2.rules.when]
+        segment = "staff"
+
+        [[flags.search-v2.rules]]
+        name = "rollout"
+        [flags.search-v2.rules.when]
+        attribute = "version"
+        op = "semver_matches"
+        value = ">=1.2.0"
+        [flags.search-v2.rules.rollout]
+        bucket_by = "account_id"
+        [[flags.search-v2.rules.rollout.buckets]]
+        variant = "on"
+        weight = 10000
+
+        [flags.killed]
+        enabled = false
+        default_variant = "a"
+        disabled_variant = "b"
+        [flags.killed.variants]
+        a = "yes"
+        b = "no"
+        """
+
+    let fs_json = parse_json(json_doc)?
+    let fs_yaml = parse_yaml(yaml_doc)?
+    let fs_toml = parse_toml(toml_doc)?
+
+    let ctx_staff = Context.for_key("bob").with_str("email", "bob@corp.dev")
+    let ctx_ver = Context.empty().with_str("version", "1.5.0").with_str("account_id", "acct-9")
+    let ctx_none = Context.for_key("guest")
+
+    assert evaluate_bool(fs_json, "search-v2", false, ctx_staff).value
+    assert evaluate_bool(fs_yaml, "search-v2", false, ctx_staff).value
+    assert evaluate_bool(fs_toml, "search-v2", false, ctx_staff).value
+
+    assert evaluate_bool(fs_json, "search-v2", false, ctx_ver).reason == .Split
+    assert evaluate_bool(fs_yaml, "search-v2", false, ctx_ver).reason == .Split
+    assert evaluate_bool(fs_toml, "search-v2", false, ctx_ver).reason == .Split
+
+    assert !evaluate_bool(fs_json, "search-v2", true, ctx_none).value
+    assert !evaluate_bool(fs_yaml, "search-v2", true, ctx_none).value
+    assert !evaluate_bool(fs_toml, "search-v2", true, ctx_none).value
+
+    assert evaluate_str(fs_json, "killed", "", ctx_none).value == "no"
+    assert evaluate_str(fs_yaml, "killed", "", ctx_none).value == "no"
+    assert evaluate_str(fs_toml, "killed", "", ctx_none).value == "no"
+}
+
+test "byte-slice parser entry points parse JSON, YAML, and TOML directly" {
+    let j = parse_json_bytes(b"{\"flags\":{\"f\":{\"variants\":{\"on\":true},\"default_variant\":\"on\"}}}")?
+    let y = parse_yaml_bytes(b"flags:\n  f:\n    variants:\n      \"on\": true\n    default_variant: \"on\"\n")?
+    let t = parse_toml_bytes(b"[flags.f]\ndefault_variant = \"on\"\n[flags.f.variants]\non = true\n")?
+
+    assert evaluate_bool(j, "f", false, Context.empty()).value
+    assert evaluate_bool(y, "f", false, Context.empty()).value
+    assert evaluate_bool(t, "f", false, Context.empty()).value
+}
+
+test "parsers reject invalid syntax, unknown operators, and semantic validation violations" {
+    assert (try parse_json("{not json")) is .Err(Error { kind: .Parse, .. })
+    assert (try parse_yaml("flags: [unterminated")) is .Err(Error { kind: .Parse, .. })
+    assert (try parse_toml("flags = [")) is .Err(Error { kind: .Parse, .. })
+
+    // Unknown operator.
+    let bad_op = """
+        {
+          "flags": {
+            "f": {
+              "variants": { "on": true },
+              "default_variant": "on",
+              "rules": [{ "when": { "attribute": "a", "op": "bogus_op", "value": 1 }, "variant": "on" }]
+            }
+          }
+        }
+        """
+    assert (try parse_json(bad_op)) is .Err(Error { kind: .Parse, .. })
+
+    // Unknown default variant -> Validation error.
+    let bad_def = """
+        { "flags": { "f": { "variants": { "on": true }, "default_variant": "missing" } } }
+        """
+    assert (try parse_json(bad_def)) is .Err(Error { kind: .Validation, .. })
+
+    // Rollout weights exceeding 10000 -> Validation error.
+    let bad_weights = """
+        {
+          "flags": {
+            "f": {
+              "variants": { "on": true, "off": false },
+              "default_variant": "off",
+              "rules": [{
+                "when": { "all": [] },
+                "rollout": { "buckets": [{ "variant": "on", "weight": 6000 }, { "variant": "off", "weight": 5000 }] }
+              }]
+            }
+          }
+        }
+        """
+    assert (try parse_json(bad_weights)) is .Err(Error { kind: .Validation, .. })
+
+    // Unknown segment -> Validation error.
+    let bad_seg = """
+        {
+          "flags": {
+            "f": {
+              "variants": { "on": true },
+              "default_variant": "on",
+              "rules": [{ "when": { "segment": "missing-seg" }, "variant": "on" }]
+            }
+          }
+        }
+        """
+    assert (try parse_json(bad_seg)) is .Err(Error { kind: .Validation, .. })
+
+    // Invalid SemVer requirement in clause -> Validation error.
+    let bad_semver = """
+        {
+          "flags": {
+            "f": {
+              "variants": { "on": true },
+              "default_variant": "on",
+              "rules": [{ "when": { "attribute": "v", "op": "semver_matches", "value": "===invalid" }, "variant": "on" }]
+            }
+          }
+        }
+        """
+    assert (try parse_json(bad_semver)) is .Err(Error { kind: .Validation, .. })
+}

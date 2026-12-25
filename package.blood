@@ -1,0 +1,18 @@
+/// `blood-flags`: pure-Blood, zero-unsafe feature-flag evaluation engine and OpenFeature-compatible SDK.
+/// Pure core (`caps: []`) with in-memory evaluation, deterministic MurmurHash3 32-bit rollouts,
+/// targeting rules, segments, SemVer matching, and JSON/YAML/TOML parsing.
+Package {
+    name: "blood-flags"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "semver", source: .Blood, caps: [] }
+        Dep { name: "yaml", source: .Blood, caps: [] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

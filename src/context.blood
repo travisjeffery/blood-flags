@@ -1,0 +1,135 @@
+/// Request-scoped OpenFeature evaluation context with a targeting key and arbitrary attributes.
+namespace flags
+
+/// Request-scoped inputs used to evaluate targeting rules and percentage rollouts.
+pub struct Context {
+    /// Optional unique subject identifier (for example a user, tenant, or session ID).
+    pub targeting_key: Option<str> = .None
+    /// Arbitrary key-value attributes matched by targeting clauses.
+    pub attributes: Map<str, Value> = Map.new()
+}
+
+/// Creates an empty evaluation context with no targeting key and no attributes.
+pub fn Context.empty() -> Context {
+    Context { targeting_key: .None, attributes: Map.new() }
+}
+
+/// Creates an evaluation context with `targeting_key` set and no attributes.
+pub fn Context.for_key(key: str) -> Context {
+    Context { targeting_key: .Some(key.clone()), attributes: Map.new() }
+}
+
+/// Returns `ctx` with `targeting_key` set to `key`.
+pub fn Context.with_targeting_key(move ctx: Context, key: str) -> Context {
+    Context { targeting_key: .Some(key.clone()), ..ctx }
+}
+
+/// Returns `ctx` with a boolean attribute inserted under `key`.
+pub fn Context.with_bool(move ctx: Context, key: str, value: bool) -> Context {
+    ctx.attributes.insert(key.clone(), .Bool(value))
+    ctx
+}
+
+/// Returns `ctx` with an integer attribute inserted under `key`.
+pub fn Context.with_int(move ctx: Context, key: str, value: i64) -> Context {
+    ctx.attributes.insert(key.clone(), .Int(value))
+    ctx
+}
+
+/// Returns `ctx` with a floating-point attribute inserted under `key`.
+pub fn Context.with_float(move ctx: Context, key: str, value: f64) -> Context {
+    ctx.attributes.insert(key.clone(), .Float(value))
+    ctx
+}
+
+/// Returns `ctx` with a string attribute inserted under `key`.
+pub fn Context.with_str(move ctx: Context, key: str, value: str) -> Context {
+    ctx.attributes.insert(key.clone(), .Str(value.clone()))
+    ctx
+}
+
+/// Returns `ctx` with an arbitrary `Value` inserted under `key`.
+pub fn Context.with_value(move ctx: Context, key: str, move value: Value) -> Context {
+    ctx.attributes.insert(key.clone(), move value)
+    ctx
+}
+
+/// Inserts or replaces an attribute in place.
+pub fn Context.set(mut ctx: Context, key: str, move value: Value) {
+    ctx.attributes.insert(key.clone(), move value)
+}
+
+/// Removes an attribute in place, returning its previous value when present.
+pub fn Context.remove(mut ctx: Context, key: str) -> Option<Value> {
+    ctx.attributes.remove(key)
+}
+
+/// Borrows the attribute stored under `key` (or a dot-separated path into nested `Value.Object`
+/// attributes such as `"user.plan"`), without cloning.
+pub fn Context.get_view(ctx: Context, key: str) -> Option<view Value> {
+    if ctx.attributes.get_view(key) is .Some(v) {
+        return .Some(v)
+    }
+    if !key.contains(".") {
+        return .None
+    }
+    let parts = key.split(".")
+    let .Some(first) = parts.get_view(0u64) else { return .None }
+    let .Some(root_v) = ctx.attributes.get_view(first) else { return .None }
+    loop (i: u64 = 1u64, cur: view Value = root_v) {
+        if i >= parts.len() { break .Some(cur) }
+        let .Some(next) = cur.get_view(parts[i]) else { break .None }
+        continue(i + 1u64, next)
+    }
+}
+
+/// Resolves an attribute value for targeting or bucketing, falling back to `ctx.targeting_key`
+/// when `key` is `"targetingKey"` or `"targeting_key"` and no explicit attribute overrides it.
+pub fn Context.resolve_attribute(ctx: Context, key: str) -> Option<Value> {
+    if ctx.get_view(key) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if key == "targetingKey" || key == "targeting_key" {
+        if ctx.targeting_key is .Some(tk) {
+            return .Some(.Str(tk.clone()))
+        }
+    }
+    .None
+}
+
+/// Merges `base` with `override_ctx` following OpenFeature context precedence:
+/// `override_ctx` overrides `base` for both `targeting_key` (when `.Some`) and matching attribute keys.
+pub fn Context.merge(base: Context, override_ctx: Context) -> Context {
+    let targeting_key: Option<str> = match override_ctx.targeting_key {
+        .Some(k) => .Some(k.clone()),
+        .None => match base.targeting_key {
+            .Some(k) => .Some(k.clone()),
+            .None => .None,
+        },
+    }
+    let attributes: Map<str, Value> = Map.new()
+    for k in base.attributes.keys_view() {
+        if base.attributes.get_view(k) is .Some(v) {
+            attributes.insert(k.clone(), v.to_owned())
+        }
+    }
+    for k in override_ctx.attributes.keys_view() {
+        if override_ctx.attributes.get_view(k) is .Some(v) {
+            attributes.insert(k.clone(), v.to_owned())
+        }
+    }
+    Context { targeting_key, attributes }
+}
+
+impl std.Eq for Context {
+    fn eq(a: Context, b: Context) -> bool {
+        if a.targeting_key != b.targeting_key { return false }
+        if a.attributes.len() != b.attributes.len() { return false }
+        for k in a.attributes.keys_view() {
+            let .Some(va) = a.attributes.get_view(k) else { return false }
+            let .Some(vb) = b.attributes.get_view(k) else { return false }
+            if va != vb { return false }
+        }
+        true
+    }
+}

@@ -1,0 +1,313 @@
+/// Comprehensive unit and edge-case tests for flag evaluation, targeting rules,
+/// segments, SemVer matching, rollouts, disabled flags, and error codes.
+namespace flags
+
+test "static flag evaluation serves default variant with STATIC reason across all types" {
+    let obj_val: Map<str, Value> = Map.new()
+    obj_val.insert("limit", .Int(50i64))
+    obj_val.insert("mode", .Str("fast"))
+
+    let str_vars: Map<str, Value> = Map.new()
+    str_vars.insert("greeting", .Str("hello"))
+    let int_vars: Map<str, Value> = Map.new()
+    int_vars.insert("default", .Int(42i64))
+    let flt_vars: Map<str, Value> = Map.new()
+    flt_vars.insert("ratio", .Float(0.75))
+    let obj_vars: Map<str, Value> = Map.new()
+    obj_vars.insert("cfg", .Object(obj_val))
+
+    let fs = FlagSet.new()
+        .with_flag(Flag.boolean("b-flag", true))
+        .with_flag(Flag.new("s-flag", "greeting", move str_vars))
+        .with_flag(Flag.new("i-flag", "default", move int_vars))
+        .with_flag(Flag.new("f-flag", "ratio", move flt_vars))
+        .with_flag(Flag.new("o-flag", "cfg", move obj_vars))
+
+    let ctx = Context.empty()
+    let bd = evaluate_bool(fs, "b-flag", false, ctx)
+    assert bd.is_ok() && bd.value && bd.reason == .Static && bd.variant == .Some("on")
+
+    let sd = evaluate_str(fs, "s-flag", "nope", ctx)
+    assert sd.is_ok() && sd.value == "hello" && sd.reason == .Static && sd.variant == .Some("greeting")
+
+    let id = evaluate_int(fs, "i-flag", 0i64, ctx)
+    assert id.is_ok() && id.value == 42i64 && id.reason == .Static
+
+    let fd = evaluate_float(fs, "f-flag", 0.0, ctx)
+    assert fd.is_ok() && fd.value == 0.75 && fd.reason == .Static
+
+    // Int flag widens cleanly to Float when read via evaluate_float.
+    let widened = evaluate_float(fs, "i-flag", 0.0, ctx)
+    assert widened.is_ok() && widened.value == 42.0 && widened.reason == .Static
+
+    let od = evaluate_object(fs, "o-flag", Value.object(), ctx)
+    assert od.is_ok() && od.reason == .Static
+    assert od.value.get_view("limit") is .Some(.Int(50i64))
+    assert od.value.get_view("mode") is .Some(.Str("fast"))
+}
+
+test "disabled flag serves disabled_variant or caller fallback with DISABLED reason" {
+    let f_with_dv = Flag.boolean("disabled-with-variant", true)
+        .with_state(.Disabled)
+        .with_disabled_variant("off")
+
+    let vars: Map<str, Value> = Map.new()
+    vars.insert("on", .Str("active"))
+    let f_no_dv = Flag.new("disabled-no-variant", "on", move vars).with_state(.Disabled)
+
+    let fs = FlagSet.new().with_flag(move f_with_dv).with_flag(move f_no_dv)
+
+    let d1 = evaluate_bool(fs, "disabled-with-variant", true, Context.empty())
+    assert d1.is_ok() && !d1.value && d1.reason == .Disabled && d1.variant == .Some("off")
+
+    let d2 = evaluate_str(fs, "disabled-no-variant", "caller-default", Context.empty())
+    assert d2.is_ok() && d2.value == "caller-default" && d2.reason == .Disabled && d2.variant is .None
+}
+
+test "missing flags and type mismatches return caller defaults and OpenFeature error codes" {
+    let fs = FlagSet.new().with_flag(Flag.boolean("bool-only", true))
+
+    let missing = evaluate_bool(fs, "does-not-exist", false, Context.empty())
+    assert missing.is_err()
+    assert !missing.value
+    assert missing.reason == .Error
+    assert missing.error_code == .Some(.FlagNotFound)
+    assert ErrorCode.FlagNotFound.as_openfeature_str() == "FLAG_NOT_FOUND"
+
+    let wrong_str = evaluate_str(fs, "bool-only", "fallback", Context.empty())
+    assert wrong_str.is_err() && wrong_str.value == "fallback" && wrong_str.error_code == .Some(.TypeMismatch)
+
+    let wrong_int = evaluate_int(fs, "bool-only", -9i64, Context.empty())
+    assert wrong_int.is_err() && wrong_int.value == -9i64 && wrong_int.error_code == .Some(.TypeMismatch)
+
+    let wrong_float = evaluate_float(fs, "bool-only", 3.5, Context.empty())
+    assert wrong_float.is_err() && wrong_float.value == 3.5 && wrong_float.error_code == .Some(.TypeMismatch)
+
+    let wrong_obj = evaluate_object(fs, "bool-only", Value.object(), Context.empty())
+    assert wrong_obj.is_err() && wrong_obj.error_code == .Some(.TypeMismatch)
+
+    let strict_err = try evaluate_strict(fs, "does-not-exist", Context.empty())
+    assert strict_err is .Err(Error { kind: .FlagNotFound, .. })
+}
+
+test "OpenFeature wire strings match specification" {
+    assert Reason.Static.as_openfeature_str() == "STATIC"
+    assert Reason.TargetingMatch.as_openfeature_str() == "TARGETING_MATCH"
+    assert Reason.Split.as_openfeature_str() == "SPLIT"
+    assert Reason.Default.as_openfeature_str() == "DEFAULT"
+    assert Reason.Disabled.as_openfeature_str() == "DISABLED"
+    assert Reason.Error.as_openfeature_str() == "ERROR"
+
+    assert ErrorCode.FlagNotFound.as_openfeature_str() == "FLAG_NOT_FOUND"
+    assert ErrorCode.TypeMismatch.as_openfeature_str() == "TYPE_MISMATCH"
+    assert ErrorCode.ParseError.as_openfeature_str() == "PARSE_ERROR"
+    assert ErrorCode.TargetingKeyMissing.as_openfeature_str() == "TARGETING_KEY_MISSING"
+    assert ErrorCode.General.as_openfeature_str() == "GENERAL"
+}
+
+test "attribute matchers cover equals, in, contains, prefix/suffix, numeric, exists, and dot paths" {
+    let flag = Flag.boolean("match-all", false).with_rule(Rule {
+        name: "comprehensive",
+        predicate: Predicate.all([
+            Predicate.equals("country", .Str("CA")),
+            Predicate.not_equals("role", .Str("banned")),
+            Predicate.is_in("plan", [.Str("pro"), .Str("enterprise")]),
+            Predicate.contains("email", .Str("@example")),
+            Predicate.contains("tags", .Str("vip")),
+            Predicate.starts_with("region", "us-"),
+            Predicate.ends_with("email", ".com"),
+            Predicate.greater_than("age", .Int(18i64)),
+            Predicate.greater_or_equal("score", .Float(9.5)),
+            Predicate.less_than("errors", .Int(5i64)),
+            Predicate.less_or_equal("latency_ms", .Float(100.0)),
+            Predicate.exists("session_id"),
+            Predicate.equals("user.tier", .Int(3i64)),
+            Predicate.equals("targetingKey", .Str("u-1")),
+        ]),
+        allocation: .Variant("on"),
+    })
+    let fs = FlagSet.new().with_flag(move flag)
+
+    let nested_user: Map<str, Value> = Map.new()
+    nested_user.insert("tier", .Int(3i64))
+
+    let good_ctx = Context.for_key("u-1")
+        .with_str("country", "CA")
+        .with_str("role", "member")
+        .with_str("plan", "enterprise")
+        .with_str("email", "ada@example.com")
+        .with_value("tags", .Array([.Str("early"), .Str("vip")]))
+        .with_str("region", "us-east-1")
+        .with_int("age", 30i64)
+        .with_int("score", 10i64)
+        .with_int("errors", 2i64)
+        .with_float("latency_ms", 100.0)
+        .with_str("session_id", "sess-99")
+        .with_value("user", .Object(nested_user))
+
+    let hit = evaluate_bool(fs, "match-all", false, good_ctx)
+    assert hit.is_ok() && hit.value && hit.reason == .TargetingMatch
+
+    let miss_ctx = good_ctx.clone().with_value("session_id", .Null)
+    let miss = evaluate_bool(fs, "match-all", false, miss_ctx)
+    assert miss.is_ok() && !miss.value && miss.reason == .Default
+}
+
+test "semver matchers evaluate precedence comparisons and Cargo-dialect requirements" {
+    let flag = Flag.boolean("semver-gate", false)
+        .with_rule(Rule {
+            name: "exact-ignoring-build",
+            predicate: Predicate.clause("ver", .SemverEquals, .Str("1.0.0+build.1")),
+            allocation: .Variant("on"),
+        })
+        .with_rule(Rule {
+            name: "range-req",
+            predicate: Predicate.all([
+                Predicate.semver_matches("ver", ">=2.1.0, <3.0.0"),
+                Predicate.clause("ver", .SemverGreaterThan, .Str("2.1.0-alpha.1")),
+                Predicate.clause("ver", .SemverLessOrEqual, .Str("2.9.9")),
+            ]),
+            allocation: .Variant("on"),
+        })
+    let fs = FlagSet.new().with_flag(move flag)
+
+    // SemVer 2.0.0 §11 ignores build metadata for precedence equality.
+    assert evaluate_bool(fs, "semver-gate", false, Context.empty().with_str("ver", "1.0.0+other")).value
+    assert evaluate_bool(fs, "semver-gate", false, Context.empty().with_str("ver", "2.4.1")).value
+    assert !evaluate_bool(fs, "semver-gate", false, Context.empty().with_str("ver", "2.0.9")).value
+    assert !evaluate_bool(fs, "semver-gate", false, Context.empty().with_str("ver", "3.0.0")).value
+    // Malformed semver fails closed to non-match.
+    assert !evaluate_bool(fs, "semver-gate", false, Context.empty().with_str("ver", "not-a-semver")).value
+}
+
+test "rule precedence picks first matching rule and supports ANY and NOT combinators" {
+    let vars: Map<str, Value> = Map.new()
+    vars.insert("first", .Str("one"))
+    vars.insert("second", .Str("two"))
+    vars.insert("fallback", .Str("default"))
+
+    let flag = Flag.new("precedence", "fallback", move vars)
+        .with_rule(Rule {
+            name: "rule-1",
+            predicate: Predicate.any([
+                Predicate.equals("env", .Str("canary")),
+                Predicate.negate(Predicate.equals("opt_out", .Bool(true))),
+            ]),
+            allocation: .Variant("first"),
+        })
+        .with_rule(Rule {
+            name: "rule-2",
+            predicate: Predicate.equals("env", .Str("prod")),
+            allocation: .Variant("second"),
+        })
+    let fs = FlagSet.new().with_flag(move flag)
+
+    // Matches rule-1 because opt_out != true even though env == prod also matches rule-2.
+    let d1 = evaluate_str(fs, "precedence", "", Context.empty().with_str("env", "prod").with_bool("opt_out", false))
+    assert d1.value == "one" && d1.reason == .TargetingMatch && d1.variant == .Some("first")
+
+    // With opt_out == true, rule-1 fails and rule-2 matches.
+    let d2 = evaluate_str(fs, "precedence", "", Context.empty().with_str("env", "prod").with_bool("opt_out", true))
+    assert d2.value == "two" && d2.reason == .TargetingMatch && d2.variant == .Some("second")
+}
+
+test "segments enforce exclusion over inclusion and dynamic predicates" {
+    let seg = Segment.new("beta")
+        .with_included("alice")
+        .with_included("mallory")
+        .with_excluded("mallory")
+        .with_predicate(Predicate.ends_with("email", "@beta.io"))
+
+    let flag = Flag.boolean("beta-ui", false).with_rule(Rule {
+        name: "beta-segment",
+        predicate: Predicate.segment("beta"),
+        allocation: .Variant("on"),
+    })
+    let fs = FlagSet.new().with_segment(move seg).with_flag(move flag)
+
+    // Explicitly included.
+    assert evaluate_bool(fs, "beta-ui", false, Context.for_key("alice")).value
+    // Excluded overrides both included and matching predicate.
+    assert !evaluate_bool(fs, "beta-ui", false, Context.for_key("mallory").with_str("email", "m@beta.io")).value
+    // Matched by segment predicate.
+    assert evaluate_bool(fs, "beta-ui", false, Context.for_key("bob").with_str("email", "bob@beta.io")).value
+    // Not in segment.
+    assert !evaluate_bool(fs, "beta-ui", false, Context.for_key("carol").with_str("email", "carol@other.io")).value
+}
+
+test "rollouts require targeting key, support bucket_by and custom salt, and fall back on partial weights" {
+    let rollout_missing_key = Rollout.new([Bucket { variant: "on", weight: 5000u32 }])
+    let f1 = Flag.boolean("partial-rollout", false).with_rule(Rule {
+        name: "half",
+        predicate: Predicate.all([]),
+        allocation: .Rollout(rollout_missing_key),
+    })
+
+    let rollout_bucket_by = Rollout.new([Bucket { variant: "on", weight: 10_000u32 }])
+        .with_bucket_by("org_id")
+        .with_salt("custom-salt")
+    let f2 = Flag.boolean("org-rollout", false).with_rule(Rule {
+        name: "by-org",
+        predicate: Predicate.all([]),
+        allocation: .Rollout(rollout_bucket_by),
+    })
+
+    let fs = FlagSet.new().with_flag(move f1).with_flag(move f2)
+
+    // Missing targeting key yields TARGETING_KEY_MISSING error.
+    let no_key = evaluate_bool(fs, "partial-rollout", true, Context.empty())
+    assert no_key.is_err() && no_key.value && no_key.error_code == .Some(.TargetingKeyMissing)
+
+    // Empty targeting key yields TARGETING_KEY_MISSING error.
+    let empty_key = evaluate_bool(fs, "partial-rollout", true, Context.for_key(""))
+    assert empty_key.is_err() && empty_key.error_code == .Some(.TargetingKeyMissing)
+
+    // bucket_by works with integer org_id even without targeting_key.
+    let by_org = evaluate_bool(fs, "org-rollout", false, Context.empty().with_int("org_id", 12345i64))
+    assert by_org.is_ok() && by_org.value && by_org.reason == .Split
+
+    // Missing bucket_by attribute yields TARGETING_KEY_MISSING.
+    let no_org = evaluate_bool(fs, "org-rollout", false, Context.for_key("u-1"))
+    assert no_org.is_err() && no_org.error_code == .Some(.TargetingKeyMissing)
+
+    // Partial rollout (0% weight) falls through to default_variant with Reason.Default.
+    let zero_roll = Flag.boolean("zero-rollout", false).with_rule(Rule {
+        name: "none",
+        predicate: Predicate.all([]),
+        allocation: .Rollout(Rollout.new([Bucket { variant: "on", weight: 0u32 }])),
+    })
+    let fs2 = FlagSet.new().with_flag(move zero_roll)
+    let fallthrough = evaluate_bool(fs2, "zero-rollout", true, Context.for_key("anyone"))
+    assert fallthrough.is_ok() && !fallthrough.value && fallthrough.reason == .Default && fallthrough.variant == .Some("off")
+}
+
+test "broken variant reference reports ErrorCode.General and cyclic segments terminate safely" {
+    let bad_vars: Map<str, Value> = Map.new()
+    bad_vars.insert("real", .Bool(true))
+    let broken = Flag.new("broken", "ghost", move bad_vars)
+
+    let seg_a = Segment.new("a").with_predicate(Predicate.segment("b"))
+    let seg_b = Segment.new("b").with_predicate(Predicate.segment("a"))
+    let cyclic = Flag.boolean("cyclic-flag", false).with_rule(Rule {
+        name: "loop",
+        predicate: Predicate.segment("a"),
+        allocation: .Variant("on"),
+    })
+
+    let fs = FlagSet.new()
+        .with_flag(move broken)
+        .with_segment(move seg_a)
+        .with_segment(move seg_b)
+        .with_flag(move cyclic)
+
+    let d_broken = evaluate_bool(fs, "broken", false, Context.empty())
+    assert d_broken.is_err() && d_broken.error_code == .Some(.General)
+
+    // Validation catches cyclic segments.
+    let v_res = try fs.validate()
+    assert v_res is .Err(Error { kind: .Validation, .. })
+
+    // Even unvalidated cyclic segments terminate cleanly via MAX_EVAL_DEPTH without stack overflow.
+    let d_cyclic = evaluate_bool(fs, "cyclic-flag", false, Context.for_key("u-1"))
+    assert d_cyclic.is_ok() && !d_cyclic.value && d_cyclic.reason == .Default
+}

@@ -1,0 +1,63 @@
+/// Unit and statistical distribution tests for MurmurHash3 32-bit hashing and bucketing.
+namespace flags
+
+test "murmur3_32 matches canonical Austin Appleby reference test vectors" {
+    assert murmur3_32(b"", 0u32) == 0x00000000u32
+    assert murmur3_32(b"", 1u32) == 0x514e28b7u32
+    assert murmur3_32(b"", 0xffffffffu32) == 0x81f16f39u32
+    assert murmur3_32(b"a", 0u32) == 0x3c2569b2u32
+    assert murmur3_32(b"ab", 0u32) == 0x9bbfd75fu32
+    assert murmur3_32(b"abc", 0u32) == 0xb3dd93fau32
+    assert murmur3_32(b"abcd", 0u32) == 0x43ed676au32
+    assert murmur3_32(b"hello", 0u32) == 0x248bfa47u32
+    assert murmur3_32(b"hello", 0x9747b28cu32) == 0x5d7f56e8u32
+    assert murmur3_32(b"The quick brown fox jumps over the lazy dog", 0u32) == 0x2e4ff723u32
+    assert murmur3_32(b"The quick brown fox jumps over the lazy dog", 0x9747b28cu32) == 0x2fa826cdu32
+}
+
+test "bucket_key matches reference hash modulo 10000 and is deterministic" {
+    let b1 = bucket_key("flag-a", "user-42")
+    let b2 = bucket_key("flag-a", "user-42")
+    assert b1 == 3134u32
+    assert b1 == b2
+    assert b1 < BASIS_POINTS_TOTAL
+    assert bucket_key("flag-b", "user-42") != b1
+    assert bucket_key("flag-a", "user-43") != b1
+}
+
+test "percentage rollout distribution approximates configured weights across 10000 subjects" {
+    let variants: Map<str, Value> = Map.new()
+    variants.insert("a", .Str("A"))
+    variants.insert("b", .Str("B"))
+    variants.insert("c", .Str("C"))
+    let rollout = Rollout.new([
+        Bucket { variant: "a", weight: 2000u32 },
+        Bucket { variant: "b", weight: 3000u32 },
+        Bucket { variant: "c", weight: 5000u32 },
+    ])
+    let rule = Rule {
+        name: "split",
+        predicate: Predicate.all([]),
+        allocation: .Rollout(rollout),
+    }
+    let fs = FlagSet.new().with_flag(Flag.new("exp-split", "c", move variants).with_rule(move rule))
+
+    let count_a: u64 = 0u64
+    let count_b: u64 = 0u64
+    let count_c: u64 = 0u64
+    for i in 0u64..10_000u64 {
+        let user = "user-$i"
+        let d = evaluate_str(fs, "exp-split", "fallback", Context.for_key(user))
+        assert d.is_ok()
+        assert d.reason == .Split
+        if d.value == "A" { count_a += 1u64 }
+        else if d.value == "B" { count_b += 1u64 }
+        else { count_c += 1u64 }
+    }
+
+    assert count_a + count_b + count_c == 10_000u64
+    // Expected: A ~ 2000 (+/- 200), B ~ 3000 (+/- 250), C ~ 5000 (+/- 250).
+    assert count_a >= 1800u64 && count_a <= 2200u64
+    assert count_b >= 2750u64 && count_b <= 3250u64
+    assert count_c >= 4750u64 && count_c <= 5250u64
+}

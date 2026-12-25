@@ -1,0 +1,287 @@
+/// Dynamic JSON-like values used for flag variants and evaluation context attributes.
+namespace flags
+
+/// Discriminant identifying the runtime type of a `flags.Value`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Value.Kind {
+    /// JSON `null`.
+    Null
+    /// Boolean (`true` or `false`).
+    Bool
+    /// Signed 64-bit integer.
+    Int
+    /// 64-bit IEEE-754 floating-point number.
+    Float
+    /// UTF-8 string.
+    Str
+    /// Ordered sequence of values.
+    Array
+    /// String-keyed map of values.
+    Object
+}
+
+/// Dynamically typed value for feature-flag variants and context attributes.
+pub enum Value {
+    /// Null / absent value.
+    Null
+    /// Boolean value.
+    Bool(bool)
+    /// Signed 64-bit integer value.
+    Int(i64)
+    /// 64-bit floating-point value.
+    Float(f64)
+    /// UTF-8 string value.
+    Str(str)
+    /// Ordered array of values.
+    Array(Vec<Value>)
+    /// Structured object mapping string keys to values.
+    Object(Map<str, Value>)
+}
+
+/// Constructs an empty `Value.Object`.
+pub fn Value.object() -> Value {
+    .Object(Map.new())
+}
+
+/// Constructs an empty `Value.Array`.
+pub fn Value.array() -> Value {
+    .Array([])
+}
+
+/// Returns the `Value.Kind` tag of `v`.
+pub fn Value.kind(v: Value) -> Value.Kind {
+    match v {
+        .Null => .Null,
+        .Bool(_) => .Bool,
+        .Int(_) => .Int,
+        .Float(_) => .Float,
+        .Str(_) => .Str,
+        .Array(_) => .Array,
+        .Object(_) => .Object,
+    }
+}
+
+/// True when `v` is `Value.Null`.
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+/// Returns the boolean when `v` is `Value.Bool`, else `.None`.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        .Null | .Int(_) | .Float(_) | .Str(_) | .Array(_) | .Object(_) => .None,
+    }
+}
+
+/// Returns the signed 64-bit integer when `v` is `Value.Int`, else `.None`.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Null | .Bool(_) | .Float(_) | .Str(_) | .Array(_) | .Object(_) => .None,
+    }
+}
+
+/// Returns the floating-point number when `v` is `Value.Float`, else `.None`.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f),
+        .Null | .Bool(_) | .Int(_) | .Str(_) | .Array(_) | .Object(_) => .None,
+    }
+}
+
+/// Returns a numeric `f64` representation for either `Value.Int` or `Value.Float`, else `.None`.
+pub fn Value.as_number(v: Value) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(f) => .Some(f),
+        .Null | .Bool(_) | .Str(_) | .Array(_) | .Object(_) => .None,
+    }
+}
+
+/// Borrows the string without cloning when `v` is `Value.Str`, else `.None`.
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v {
+        .Str(s) => .Some(s),
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Array(_) | .Object(_) => .None,
+    }
+}
+
+/// Borrows the element slice without cloning when `v` is `Value.Array`, else `.None`.
+pub fn Value.as_array(v: Value) -> Option<view Vec<Value>> {
+    match v {
+        .Array(items) => .Some(items),
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) | .Object(_) => .None,
+    }
+}
+
+/// Borrows the member map without cloning when `v` is `Value.Object`, else `.None`.
+pub fn Value.as_object(v: Value) -> Option<view Map<str, Value>> {
+    match v {
+        .Object(fields) => .Some(fields),
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) | .Array(_) => .None,
+    }
+}
+
+/// Borrows the field stored under `key` when `v` is `Value.Object`, else `.None`.
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> {
+    match v {
+        .Object(fields) => fields.get_view(key),
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) | .Array(_) => .None,
+    }
+}
+
+/// Borrows element `index` when `v` is `Value.Array` and `index < items.len()`, else `.None`.
+pub fn Value.at_view(v: Value, index: u64) -> Option<view Value> {
+    match v {
+        .Array(items) => items.get_view(index),
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) | .Object(_) => .None,
+    }
+}
+
+/// Resolves a literal key or dot-separated path (such as `"user.plan"`) within a `Value.Object`.
+/// Checks for a direct literal key match first before traversing `.`-delimited segments.
+pub fn Value.get_path_view(v: Value, path: str) -> Option<view Value> {
+    let .Object(fields) = v else { return .None }
+    if fields.get_view(path) is .Some(found) {
+        return .Some(found)
+    }
+    if !path.contains(".") {
+        return .None
+    }
+    let parts = path.split(".")
+    loop (i: u64 = 0u64, cur: view Value = v) {
+        if i >= parts.len() { break .Some(cur) }
+        let .Some(next) = cur.get_view(parts[i]) else { break .None }
+        continue(i + 1u64, next)
+    }
+}
+
+priv fn value_eq_maps(a: Map<str, Value>, b: Map<str, Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let .Some(va) = a.get_view(k) else { return false }
+        let .Some(vb) = b.get_view(k) else { return false }
+        if va != vb { return false }
+    }
+    true
+}
+
+priv fn value_eq_vecs(a: Vec<Value>, b: Vec<Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool {
+        match a {
+            .Null => b is .Null,
+            .Bool(x) => if b is .Bool(y) { x == y } else { false },
+            .Int(x) => if b is .Int(y) { x == y } else { false },
+            .Float(x) => if b is .Float(y) { x == y } else { false },
+            .Str(x) => if b is .Str(y) { x == y } else { false },
+            .Array(xs) => if b is .Array(ys) { value_eq_vecs(xs, ys) } else { false },
+            .Object(ma) => if b is .Object(mb) { value_eq_maps(ma, mb) } else { false },
+        }
+    }
+}
+
+priv fn value_write_json(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Float(f) => {
+            if std.f64.is_finite(f) {
+                out.push_str(std.json.encode(f))
+            } else {
+                out.push_str("null")
+            }
+        },
+        .Str(s) => out.push_str(std.json.encode(s)),
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                value_write_json(items[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object(fields) => {
+            out.push_byte('{')
+            let first: bool = true
+            for k in fields.keys_view() {
+                let .Some(val) = fields.get_view(k) else { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str(std.json.encode(k))
+                out.push_byte(':')
+                value_write_json(val, mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Encodes `v` as compact RFC 8259 JSON text. Non-finite floats serialize as `null`.
+pub fn Value.to_json_str(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    value_write_json(v, mut out)
+    out.to_str() ?? "null"
+}
+
+impl std.Show for Value {
+    fn show(x: Value, mut s: str) {
+        s.push(x.to_json_str())
+    }
+}
+
+/// Converts a `std.json.Value` into a `flags.Value`, preserving integer precision when the JSON
+/// number fits in `i64` and falling back to `Value.Float` otherwise.
+pub fn Value.from_json(v: std.json.Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { .. } => {
+            if v.as_i64() is .Some(n) {
+                .Int(n)
+            } else if v.as_f64() is .Some(f) {
+                .Float(f)
+            } else {
+                .Null
+            }
+        },
+        .Str { value } => .Str(value.clone()),
+        .List { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(Value.from_json(items.get(i)))
+            }
+            .Array(out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Map<str, Value> = Map.new()
+            for i in 0..n {
+                out.insert(keys.get(i).clone(), Value.from_json(values.get(i)))
+            }
+            .Object(out)
+        },
+    }
+}
+
+/// Converts a `flags.Value` into a `std.json.Value`.
+pub fn Value.to_json(v: Value) -> std.json.Value {
+    try { std.json.Value.parse(v.to_json_str())? } catch { std.json.Bad { .. } => .Null }
+}
+
+/// Parses a single JSON value from `text` into a `flags.Value`.
+pub fn Value.parse_json(text: str) -> Value fails { Error } {
+    let jv = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { at, expected, .. } => fail Error.parse("invalid JSON value at byte $at (expected $expected)")
+    }
+    Value.from_json(jv)
+}

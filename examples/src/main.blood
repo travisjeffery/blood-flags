@@ -1,0 +1,160 @@
+/// Runnable examples demonstrating `blood-flags` and `blood-flags.fs`.
+namespace flags_examples
+
+priv fn demo_basic_openfeature() -> str fails { flags.Error } {
+    let config_json = """
+        {
+          "segments": {
+            "beta-testers": {
+              "included": ["alice"],
+              "when": {
+                "all": [
+                  { "attribute": "email", "op": "ends_with", "value": "@example.com" },
+                  { "attribute": "app_version", "op": "semver_matches", "value": ">=2.0.0" }
+                ]
+              }
+            }
+          },
+          "flags": {
+            "new-checkout": {
+              "state": "ENABLED",
+              "variants": {
+                "on": true,
+                "off": false
+              },
+              "default_variant": "off",
+              "disabled_variant": "off",
+              "rules": [
+                {
+                  "name": "beta-cohort",
+                  "when": { "segment": "beta-testers" },
+                  "variant": "on"
+                },
+                {
+                  "name": "gradual-rollout",
+                  "when": { "attribute": "country", "op": "in", "value": ["CA", "US"] },
+                  "rollout": {
+                    "buckets": [
+                      { "variant": "on", "weight": 2500 },
+                      { "variant": "off", "weight": 7500 }
+                    ]
+                  }
+                }
+              ]
+            },
+            "welcome-banner": {
+              "variants": {
+                "standard": "Welcome!",
+                "vip": "Welcome back, VIP!"
+              },
+              "default_variant": "standard",
+              "rules": [
+                {
+                  "when": { "attribute": "plan", "op": "equals", "value": "enterprise" },
+                  "variant": "vip"
+                }
+              ]
+            }
+          }
+        }
+        """
+
+    let provider = flags.MemoryProvider.from_json(config_json)?
+    let api = flags.Api.new(move provider)
+        .with_context(flags.Context.empty().with_str("country", "CA"))
+    let client = api.client("checkout-service")
+
+    let alice_ctx = flags.Context.for_key("alice").with_str("plan", "enterprise")
+    let checkout = client.bool_details("new-checkout", false, alice_ctx)
+    let banner = client.str_value("welcome-banner", "Hi", alice_ctx)
+    let reason = checkout.reason.as_openfeature_str()
+    "checkout=${checkout.value} reason=$reason banner=$banner"
+}
+
+priv fn demo_yaml_and_toml() -> str fails { flags.Error } {
+    let yaml_doc = """
+        flags:
+          max-retries:
+            variants:
+              low: 2
+              high: 5
+            default_variant: low
+            rules:
+              - when:
+                  attribute: tier
+                  op: greater_or_equal
+                  value: 3
+                variant: high
+        """
+    let yaml_provider = flags.MemoryProvider.from_yaml(yaml_doc)?
+    let yaml_client = flags.Client.new(move yaml_provider)
+    let retries = yaml_client.int_value("max-retries", 1i64, flags.Context.empty().with_int("tier", 4i64))
+
+    let toml_doc = """
+        [flags.theme]
+        default_variant = "light"
+
+        [flags.theme.variants]
+        light = { bg = "#ffffff", accent = "#0055ff" }
+        dark = { bg = "#111111", accent = "#33aaff" }
+
+        [[flags.theme.rules]]
+        variant = "dark"
+        [flags.theme.rules.when]
+        attribute = "prefers_dark"
+        op = "equals"
+        value = true
+        """
+    let toml_provider = flags.MemoryProvider.from_toml(toml_doc)?
+    let toml_client = flags.Client.new(move toml_provider)
+    let theme = toml_client.object_value(
+        "theme",
+        flags.Value.object(),
+        flags.Context.empty().with_bool("prefers_dark", true),
+    )
+    let accent = if theme.get_view("accent") is .Some(.Str(s)) { s.clone() } else { "none" }
+    "retries=$retries accent=$accent"
+}
+
+priv fn demo_service_evaluator() -> bool {
+    let flag_set = flags.FlagSet.new()
+        .with_flag(flags.Flag.boolean("dark-launch", true))
+    provide { flags.Evaluator.Memory(move flag_set) } {
+        flags.bool_value("dark-launch", false, flags.Context.empty())
+    }
+}
+
+priv fn demo_fs_loader() -> bool needs { std.sys.Fs } fails { flags.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/demo")?
+    std.sys.Fs.write(
+        "/demo/flags.toml",
+        std.bytes.of_str("[flags.file-flag]\ndefault_variant = \"on\"\n[flags.file-flag.variants]\non = true\n"),
+    )?
+    let provider = flags.fs.load_provider("/demo/flags.toml")?
+    let client = flags.Client.new(move provider)
+    client.bool_value("file-flag", false, flags.Context.empty())
+}
+
+/// Runs the `blood-flags` examples and prints their evaluation results to stdout.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let s1 = demo_basic_openfeature()?
+        let s2 = demo_yaml_and_toml()?
+        let s3 = demo_service_evaluator()
+        let s4 = provide { std.sys.MemFs } { demo_fs_loader()? }
+        std.sys.Stdio.write_out("openfeature: $s1\n")?
+        std.sys.Stdio.write_out("formats: $s2\n")?
+        std.sys.Stdio.write_out("service: dark-launch=$s3\n")?
+        std.sys.Stdio.write_out("fs-loader: file-flag=$s4\n")?
+        0u8
+    } catch {
+        flags.Error { kind, message, .. } => {
+            std.sys.Stdio.eprintln("flags error ($kind): $message")
+            1u8
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("io error ($path): $kind")
+            1u8
+        }
+    }
+}

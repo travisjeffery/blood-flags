@@ -1,0 +1,162 @@
+/// Evaluation reasons, OpenFeature error codes, evaluation details, and typed errors.
+namespace flags
+
+/// Why an evaluation produced its returned value, matching OpenFeature resolution reasons.
+@derive(Copy, Eq, Hash, Show)
+pub enum Reason {
+    /// Flag is enabled with no targeting rules and served its static default variant.
+    Static
+    /// A targeting rule matched and resolved to a fixed variant.
+    TargetingMatch
+    /// A targeting rule matched and selected a variant via deterministic percentage rollout.
+    Split
+    /// Flag is enabled, no targeting rule matched (or a partial rollout fell through), and the default variant was served.
+    Default
+    /// Flag is disabled and served its disabled/off variant (or the caller's fallback default).
+    Disabled
+    /// Evaluation failed and returned the caller's fallback default value with an `ErrorCode`.
+    Error
+}
+
+/// Returns the canonical OpenFeature wire string (`STATIC`, `TARGETING_MATCH`, `SPLIT`, `DEFAULT`, `DISABLED`, `ERROR`).
+pub fn Reason.as_openfeature_str(r: Reason) -> str {
+    match r {
+        .Static => "STATIC",
+        .TargetingMatch => "TARGETING_MATCH",
+        .Split => "SPLIT",
+        .Default => "DEFAULT",
+        .Disabled => "DISABLED",
+        .Error => "ERROR",
+    }
+}
+
+/// OpenFeature-compatible evaluation error codes.
+@derive(Copy, Eq, Hash, Show)
+pub enum ErrorCode {
+    /// No flag with the requested key exists in the provider.
+    FlagNotFound
+    /// The resolved variant's value type does not match the requested getter type.
+    TypeMismatch
+    /// A flag definition document or rule value could not be parsed.
+    ParseError
+    /// A percentage rollout required a targeting key (or bucket-by attribute) that was absent or empty.
+    TargetingKeyMissing
+    /// Any other evaluation or configuration error (such as a missing variant or cyclic segment).
+    General
+}
+
+/// Returns the canonical OpenFeature wire string (`FLAG_NOT_FOUND`, `TYPE_MISMATCH`, `PARSE_ERROR`, `TARGETING_KEY_MISSING`, `GENERAL`).
+pub fn ErrorCode.as_openfeature_str(code: ErrorCode) -> str {
+    match code {
+        .FlagNotFound => "FLAG_NOT_FOUND",
+        .TypeMismatch => "TYPE_MISMATCH",
+        .ParseError => "PARSE_ERROR",
+        .TargetingKeyMissing => "TARGETING_KEY_MISSING",
+        .General => "GENERAL",
+    }
+}
+
+/// Categorized cause of a recoverable `flags.Error`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error.Kind {
+    /// Input document (JSON, YAML, or TOML) failed syntax or schema parsing.
+    Parse
+    /// Flag set failed semantic validation (for example, unknown variant, rollout weight overflow, or cyclic segment).
+    Validation
+    /// Requested flag key was not found.
+    FlagNotFound
+    /// Resolved flag value did not match the requested type.
+    TypeMismatch
+    /// Percentage rollout required a missing or empty targeting/bucket key.
+    TargetingKeyMissing
+    /// General evaluation or configuration error.
+    General
+}
+
+/// Typed recoverable error for flag-definition parsing, validation, and strict evaluation.
+@derive(Eq, Show)
+pub struct Error {
+    /// Structured error category.
+    pub kind: Error.Kind
+    /// Human-readable description of what failed.
+    pub message: str
+    /// Optional flag key associated with the error.
+    pub flag_key: Option<str> = .None
+}
+
+/// Creates a parse error with `message`.
+pub fn Error.parse(message: str) -> Error {
+    Error { kind: .Parse, message: message.clone(), flag_key: .None }
+}
+
+/// Creates a validation error with `message` and optional `flag_key`.
+pub fn Error.validation(message: str, flag_key: Option<str>) -> Error {
+    Error { kind: .Validation, message: message.clone(), flag_key: flag_key.clone() }
+}
+
+/// Creates a general error with `message` and optional `flag_key`.
+pub fn Error.general(message: str, flag_key: Option<str>) -> Error {
+    Error { kind: .General, message: message.clone(), flag_key: flag_key.clone() }
+}
+
+/// Maps an `ErrorCode` to its corresponding `Error.Kind`.
+pub fn Error.kind_from_code(code: ErrorCode) -> Error.Kind {
+    match code {
+        .FlagNotFound => .FlagNotFound,
+        .TypeMismatch => .TypeMismatch,
+        .ParseError => .Parse,
+        .TargetingKeyMissing => .TargetingKeyMissing,
+        .General => .General,
+    }
+}
+
+/// OpenFeature-compatible evaluation details for a resolved flag value of type `T`.
+@derive(Eq)
+pub struct Details<T> {
+    /// Key of the evaluated flag.
+    pub flag_key: str
+    /// Resolved flag value, or the caller's default value on error or disabled fallback.
+    pub value: T
+    /// Name of the selected variant when evaluation resolved a defined variant.
+    pub variant: Option<str> = .None
+    /// Reason describing how the value was chosen.
+    pub reason: Reason
+    /// Structured OpenFeature error code when `reason` is `Reason.Error`.
+    pub error_code: Option<ErrorCode> = .None
+    /// Diagnostic message accompanying `error_code`.
+    pub error_message: Option<str> = .None
+}
+
+/// True when evaluation completed without an error code.
+pub fn Details.is_ok<T>(d: Details<T>) -> bool {
+    d.error_code is .None
+}
+
+/// True when evaluation produced an error code.
+pub fn Details.is_err<T>(d: Details<T>) -> bool {
+    d.error_code is .Some(_)
+}
+
+/// Constructs a successful `Details<T>` with no error code.
+pub fn Details.ok<T>(flag_key: str, move value: T, variant: Option<str>, reason: Reason) -> Details<T> {
+    Details {
+        flag_key: flag_key.clone(),
+        value,
+        variant: variant.clone(),
+        reason,
+        error_code: .None,
+        error_message: .None,
+    }
+}
+
+/// Constructs an error `Details<T>` returning the caller's `default_value`.
+pub fn Details.err<T>(flag_key: str, move default_value: T, code: ErrorCode, message: str) -> Details<T> {
+    Details {
+        flag_key: flag_key.clone(),
+        value: default_value,
+        variant: .None,
+        reason: .Error,
+        error_code: .Some(code),
+        error_message: .Some(message.clone()),
+    }
+}

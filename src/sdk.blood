@@ -1,0 +1,625 @@
+/// OpenFeature-compatible SDK surface: `Api`, `Client`, `Provider`, `MemoryProvider`,
+/// `NoopProvider`, optional lifecycle `Hook`s, and Blood's `Evaluator` service + layers.
+namespace flags
+
+/// Metadata describing an OpenFeature `Provider`.
+@derive(Eq, Show)
+pub struct ProviderMetadata {
+    /// Human-readable provider name (for example `"in-memory"` or `"noop"`).
+    pub name: str
+}
+
+/// OpenFeature-compatible provider interface for typed flag resolution.
+pub trait Provider {
+    /// Returns metadata identifying this provider.
+    fn metadata(p: Self) -> ProviderMetadata
+    /// Resolves a boolean flag, returning `default_value` on error.
+    fn resolve_bool(p: Self, key: str, default_value: bool, context: Context) -> Details<bool>
+    /// Resolves a string flag, returning `default_value` on error.
+    fn resolve_str(p: Self, key: str, default_value: str, context: Context) -> Details<str>
+    /// Resolves an integer flag, returning `default_value` on error.
+    fn resolve_int(p: Self, key: str, default_value: i64, context: Context) -> Details<i64>
+    /// Resolves a floating-point flag, returning `default_value` on error.
+    fn resolve_float(p: Self, key: str, default_value: f64, context: Context) -> Details<f64>
+    /// Resolves a structured (`Object` or `Array`) flag, returning `default_value` on error.
+    fn resolve_object(p: Self, key: str, move default_value: Value, context: Context) -> Details<Value>
+    /// Resolves a flag of any `Value` kind without type-mismatch checking.
+    fn resolve_value(p: Self, key: str, move default_value: Value, context: Context) -> Details<Value>
+}
+
+/// Default OpenFeature no-op provider that always returns the caller's default value with `Reason.Default`.
+@derive(Copy, Eq, Show)
+pub struct NoopProvider {}
+
+/// Creates a `NoopProvider`.
+pub fn NoopProvider.new() -> NoopProvider {
+    NoopProvider {}
+}
+
+impl Provider for NoopProvider {
+    fn metadata(_p: NoopProvider) -> ProviderMetadata {
+        ProviderMetadata { name: "noop" }
+    }
+    fn resolve_bool(_p: NoopProvider, key: str, default_value: bool, _context: Context) -> Details<bool> {
+        Details.ok(key, default_value, .None, .Default)
+    }
+    fn resolve_str(_p: NoopProvider, key: str, default_value: str, _context: Context) -> Details<str> {
+        Details.ok(key, default_value.clone(), .None, .Default)
+    }
+    fn resolve_int(_p: NoopProvider, key: str, default_value: i64, _context: Context) -> Details<i64> {
+        Details.ok(key, default_value, .None, .Default)
+    }
+    fn resolve_float(_p: NoopProvider, key: str, default_value: f64, _context: Context) -> Details<f64> {
+        Details.ok(key, default_value, .None, .Default)
+    }
+    fn resolve_object(_p: NoopProvider, key: str, move default_value: Value, _context: Context) -> Details<Value> {
+        Details.ok(key, move default_value, .None, .Default)
+    }
+    fn resolve_value(_p: NoopProvider, key: str, move default_value: Value, _context: Context) -> Details<Value> {
+        Details.ok(key, move default_value, .None, .Default)
+    }
+}
+
+/// Pure in-memory OpenFeature `Provider` backed by a `FlagSet`.
+pub struct MemoryProvider {
+    /// Underlying flags and segments evaluated by this provider.
+    pub flag_set: FlagSet
+}
+
+/// Creates a `MemoryProvider` from a `FlagSet`.
+pub fn MemoryProvider.new(move flag_set: FlagSet) -> MemoryProvider {
+    MemoryProvider { flag_set }
+}
+
+/// Creates a `MemoryProvider` from a map of flags.
+pub fn MemoryProvider.from_flags(move flags: Map<str, Flag>) -> MemoryProvider {
+    MemoryProvider { flag_set: FlagSet.from_flags(move flags) }
+}
+
+/// Parses JSON flag definitions into a `MemoryProvider`.
+pub fn MemoryProvider.from_json(text: str) -> MemoryProvider fails { Error } {
+    MemoryProvider { flag_set: parse_json(text)? }
+}
+
+/// Parses YAML 1.2.2 flag definitions into a `MemoryProvider`.
+pub fn MemoryProvider.from_yaml(text: str) -> MemoryProvider fails { Error } {
+    MemoryProvider { flag_set: parse_yaml(text)? }
+}
+
+/// Parses TOML flag definitions into a `MemoryProvider`.
+pub fn MemoryProvider.from_toml(text: str) -> MemoryProvider fails { Error } {
+    MemoryProvider { flag_set: parse_toml(text)? }
+}
+
+/// Inserts or replaces a flag definition in place.
+pub fn MemoryProvider.set_flag(mut p: MemoryProvider, move flag: Flag) {
+    p.flag_set.insert_flag(move flag)
+}
+
+/// Inserts or replaces a segment definition in place.
+pub fn MemoryProvider.set_segment(mut p: MemoryProvider, move segment: Segment) {
+    p.flag_set.insert_segment(move segment)
+}
+
+/// Removes and returns a flag by key when present.
+pub fn MemoryProvider.remove_flag(mut p: MemoryProvider, key: str) -> Option<Flag> {
+    p.flag_set.remove_flag(key)
+}
+
+impl Provider for MemoryProvider {
+    fn metadata(_p: MemoryProvider) -> ProviderMetadata {
+        ProviderMetadata { name: "in-memory" }
+    }
+    fn resolve_bool(p: MemoryProvider, key: str, default_value: bool, context: Context) -> Details<bool> {
+        evaluate_bool(p.flag_set, key, default_value, context)
+    }
+    fn resolve_str(p: MemoryProvider, key: str, default_value: str, context: Context) -> Details<str> {
+        evaluate_str(p.flag_set, key, default_value, context)
+    }
+    fn resolve_int(p: MemoryProvider, key: str, default_value: i64, context: Context) -> Details<i64> {
+        evaluate_int(p.flag_set, key, default_value, context)
+    }
+    fn resolve_float(p: MemoryProvider, key: str, default_value: f64, context: Context) -> Details<f64> {
+        evaluate_float(p.flag_set, key, default_value, context)
+    }
+    fn resolve_object(p: MemoryProvider, key: str, move default_value: Value, context: Context) -> Details<Value> {
+        evaluate_object(p.flag_set, key, move default_value, context)
+    }
+    fn resolve_value(p: MemoryProvider, key: str, move default_value: Value, context: Context) -> Details<Value> {
+        evaluate_value(p.flag_set, key, move default_value, context)
+    }
+}
+
+/// Read-only snapshot passed to OpenFeature lifecycle hooks during an evaluation.
+@derive(Eq)
+pub struct HookContext {
+    /// Evaluated flag key.
+    pub flag_key: str
+    /// Requested OpenFeature value type.
+    pub flag_type: Value.Kind
+    /// Caller-supplied fallback default value.
+    pub default_value: Value
+    /// Effective merged evaluation context.
+    pub context: Context
+    /// Client domain string (empty for the default client).
+    pub client_domain: str = ""
+    /// Active provider name.
+    pub provider_name: str = ""
+}
+
+/// Optional OpenFeature-style lifecycle hook attached to an `Api` or `Client`.
+///
+/// Hooks execute in OpenFeature order:
+/// - `before` runs forward (API hooks then client hooks), optionally returning context attributes
+///   merged on top of the current evaluation context.
+/// - `after` runs in reverse order when evaluation succeeds (`error_code is .None`).
+/// - `on_error` runs in reverse order when evaluation produces an `ErrorCode`.
+/// - `finally_after` always runs in reverse order after `after` or `on_error`.
+pub struct Hook {
+    /// Optional descriptive hook name.
+    pub name: str = ""
+    /// Optional pre-evaluation hook that can enrich or override the evaluation context.
+    pub before: Option<fn(HookContext) -> Option<Context>> = .None
+    /// Optional post-success hook receiving the evaluation details as `Details<Value>`.
+    pub after: Option<fn(HookContext, Details<Value>) -> ()> = .None
+    /// Optional error hook invoked when evaluation returns an `ErrorCode`.
+    pub on_error: Option<fn(HookContext, ErrorCode, str) -> ()> = .None
+    /// Optional terminal hook invoked on every evaluation regardless of outcome.
+    pub finally_after: Option<fn(HookContext, Details<Value>) -> ()> = .None
+}
+
+/// Creates a `Hook` with only a `before` context-enrichment callback.
+pub fn Hook.before_only(name: str, f: fn(HookContext) -> Option<Context>) -> Hook {
+    Hook { name: name.clone(), before: .Some(f), after: .None, on_error: .None, finally_after: .None }
+}
+
+/// Top-level OpenFeature API container holding a provider, global context, and global hooks.
+pub struct Api<P: Provider> {
+    /// Active flag provider.
+    pub provider: P
+    /// Global evaluation context merged beneath client and invocation contexts.
+    pub context: Context = Context.empty()
+    /// Global lifecycle hooks inherited by clients created from this API.
+    pub hooks: Vec<Hook> = []
+}
+
+/// Creates a new OpenFeature `Api` backed by `provider`.
+pub fn Api.new<P: Provider>(move provider: P) -> Api<P> {
+    Api { provider, context: Context.empty(), hooks: [] }
+}
+
+/// Returns `api` with its global evaluation `context` set.
+pub fn Api.with_context<P: Provider>(move api: Api<P>, move context: Context) -> Api<P> {
+    Api { context, ..api }
+}
+
+/// Returns `api` with `hook` appended to its global hooks.
+pub fn Api.with_hook<P: Provider>(move api: Api<P>, move hook: Hook) -> Api<P> {
+    api.hooks.push(move hook)
+    api
+}
+
+/// Replaces the global evaluation context in place.
+pub fn Api.set_context<P: Provider>(mut api: Api<P>, move context: Context) {
+    api.context = context
+}
+
+/// Appends a global lifecycle hook in place.
+pub fn Api.add_hook<P: Provider>(mut api: Api<P>, move hook: Hook) {
+    api.hooks.push(move hook)
+}
+
+/// Returns the active provider's metadata.
+pub fn Api.provider_metadata<P: Provider>(api: Api<P>) -> ProviderMetadata {
+    api.provider.metadata()
+}
+
+/// Creates a domain-scoped `Client<P>` cloning the API's provider, global context, and global hooks.
+pub fn Api.client<P: Provider + std.Clone>(api: Api<P>, domain: str) -> Client<P> {
+    Client {
+        domain: domain.clone(),
+        provider: api.provider.clone(),
+        global_context: api.context.clone(),
+        context: Context.empty(),
+        hooks: api.hooks.clone(),
+    }
+}
+
+/// Creates a default (empty-domain) `Client<P>` from `api`.
+pub fn Api.default_client<P: Provider + std.Clone>(api: Api<P>) -> Client<P> {
+    api.client("")
+}
+
+/// Consumes `api` and creates a domain-scoped `Client<P>` without cloning the provider.
+pub fn Api.into_client<P: Provider>(move api: Api<P>, domain: str) -> Client<P> {
+    Client {
+        domain: domain.clone(),
+        provider: api.provider,
+        global_context: api.context,
+        context: Context.empty(),
+        hooks: api.hooks,
+    }
+}
+
+/// OpenFeature-compatible client providing typed evaluation methods with context merging and hooks.
+pub struct Client<P: Provider> {
+    /// Logical client domain (empty for the default client).
+    pub domain: str = ""
+    /// Underlying provider resolving flag evaluations.
+    pub provider: P
+    /// Inherited API-level evaluation context.
+    pub global_context: Context = Context.empty()
+    /// Client-scoped evaluation context overriding `global_context`.
+    pub context: Context = Context.empty()
+    /// Ordered lifecycle hooks (API hooks followed by client hooks).
+    pub hooks: Vec<Hook> = []
+}
+
+/// Creates a standalone `Client<P>` directly from `provider`.
+pub fn Client.new<P: Provider>(move provider: P) -> Client<P> {
+    Client {
+        domain: "",
+        provider,
+        global_context: Context.empty(),
+        context: Context.empty(),
+        hooks: [],
+    }
+}
+
+/// Returns `client` with `domain` set.
+pub fn Client.with_domain<P: Provider>(move client: Client<P>, domain: str) -> Client<P> {
+    Client { domain: domain.clone(), ..client }
+}
+
+/// Returns `client` with client-level `context` set.
+pub fn Client.with_context<P: Provider>(move client: Client<P>, move context: Context) -> Client<P> {
+    Client { context, ..client }
+}
+
+/// Returns `client` with `hook` appended to its hook list.
+pub fn Client.with_hook<P: Provider>(move client: Client<P>, move hook: Hook) -> Client<P> {
+    client.hooks.push(move hook)
+    client
+}
+
+/// Replaces client-level evaluation context in place.
+pub fn Client.set_context<P: Provider>(mut client: Client<P>, move context: Context) {
+    client.context = context
+}
+
+/// Appends a client-level lifecycle hook in place.
+pub fn Client.add_hook<P: Provider>(mut client: Client<P>, move hook: Hook) {
+    client.hooks.push(move hook)
+}
+
+/// Returns the client's logical domain.
+pub fn Client.domain<P: Provider>(client: Client<P>) -> str {
+    client.domain.clone()
+}
+
+/// Returns the underlying provider's metadata.
+pub fn Client.provider_metadata<P: Provider>(client: Client<P>) -> ProviderMetadata {
+    client.provider.metadata()
+}
+
+priv fn merge_client_context<P: Provider>(client: Client<P>, invocation: Context) -> Context {
+    let base = Context.merge(client.global_context, client.context)
+    Context.merge(base, invocation)
+}
+
+priv fn run_before_hooks<P: Provider>(
+    client: Client<P>,
+    flag_key: str,
+    flag_type: Value.Kind,
+    default_value: Value,
+    move merged: Context,
+) -> (Context, HookContext) {
+    let provider_name = client.provider.metadata().name
+    let cur_ctx = merged
+    let hctx = HookContext {
+        flag_key: flag_key.clone(),
+        flag_type,
+        default_value: default_value.clone(),
+        context: cur_ctx.clone(),
+        client_domain: client.domain.clone(),
+        provider_name,
+    }
+    if client.hooks.is_empty() {
+        return (cur_ctx, hctx)
+    }
+    for i in 0..client.hooks.len() {
+        if client.hooks[i].before is .Some(before_fn) {
+            if before_fn(hctx) is .Some(patch) {
+                cur_ctx = Context.merge(cur_ctx, patch)
+                hctx = HookContext { context: cur_ctx.clone(), ..hctx }
+            }
+        }
+    }
+    (cur_ctx, hctx)
+}
+
+priv fn run_after_hooks<P: Provider>(client: Client<P>, hctx: HookContext, details: Details<Value>) {
+    if client.hooks.is_empty() { return }
+    let i: u64 = client.hooks.len()
+    while i > 0u64 {
+        i -= 1u64
+        match details.error_code {
+            .None => {
+                if client.hooks[i].after is .Some(after_fn) {
+                    after_fn(hctx, details)
+                }
+            },
+            .Some(code) => {
+                if client.hooks[i].on_error is .Some(err_fn) {
+                    let msg = details.error_message ?? ""
+                    err_fn(hctx, code, msg)
+                }
+            },
+        }
+    }
+    let j: u64 = client.hooks.len()
+    while j > 0u64 {
+        j -= 1u64
+        if client.hooks[j].finally_after is .Some(fin_fn) {
+            fin_fn(hctx, details)
+        }
+    }
+}
+
+/// Evaluates a boolean flag and returns full `Details<bool>`.
+pub fn Client.bool_details<P: Provider>(
+    client: Client<P>,
+    key: str,
+    default_value: bool,
+    context: Context,
+) -> Details<bool> {
+    let merged = merge_client_context(client, context)
+    let (eff_ctx, hctx) = run_before_hooks(client, key.clone(), .Bool, .Bool(default_value), move merged)
+    let d = client.provider.resolve_bool(key, default_value, eff_ctx)
+    if !client.hooks.is_empty() {
+        let vd: Details<Value> = Details {
+            flag_key: d.flag_key.clone(),
+            value: Value.Bool(d.value),
+            variant: d.variant.clone(),
+            reason: d.reason,
+            error_code: d.error_code,
+            error_message: d.error_message.clone(),
+        }
+        run_after_hooks(client, hctx, vd)
+    }
+    d
+}
+
+/// Evaluates a boolean flag and returns its resolved value (or `default_value`).
+pub fn Client.bool_value<P: Provider>(
+    client: Client<P>,
+    key: str,
+    default_value: bool,
+    context: Context,
+) -> bool {
+    client.bool_details(key, default_value, context).value
+}
+
+/// Evaluates a string flag and returns full `Details<str>`.
+pub fn Client.str_details<P: Provider>(
+    client: Client<P>,
+    key: str,
+    default_value: str,
+    context: Context,
+) -> Details<str> {
+    let merged = merge_client_context(client, context)
+    let (eff_ctx, hctx) = run_before_hooks(client, key.clone(), .Str, .Str(default_value.clone()), move merged)
+    let d = client.provider.resolve_str(key, default_value, eff_ctx)
+    if !client.hooks.is_empty() {
+        let vd: Details<Value> = Details {
+            flag_key: d.flag_key.clone(),
+            value: Value.Str(d.value.clone()),
+            variant: d.variant.clone(),
+            reason: d.reason,
+            error_code: d.error_code,
+            error_message: d.error_message.clone(),
+        }
+        run_after_hooks(client, hctx, vd)
+    }
+    d
+}
+
+/// Evaluates a string flag and returns its resolved value (or `default_value`).
+pub fn Client.str_value<P: Provider>(
+    client: Client<P>,
+    key: str,
+    default_value: str,
+    context: Context,
+) -> str {
+    client.str_details(key, default_value, context).value
+}
+
+/// Evaluates an integer flag and returns full `Details<i64>`.
+pub fn Client.int_details<P: Provider>(
+    client: Client<P>,
+    key: str,
+    default_value: i64,
+    context: Context,
+) -> Details<i64> {
+    let merged = merge_client_context(client, context)
+    let (eff_ctx, hctx) = run_before_hooks(client, key.clone(), .Int, .Int(default_value), move merged)
+    let d = client.provider.resolve_int(key, default_value, eff_ctx)
+    if !client.hooks.is_empty() {
+        let vd: Details<Value> = Details {
+            flag_key: d.flag_key.clone(),
+            value: Value.Int(d.value),
+            variant: d.variant.clone(),
+            reason: d.reason,
+            error_code: d.error_code,
+            error_message: d.error_message.clone(),
+        }
+        run_after_hooks(client, hctx, vd)
+    }
+    d
+}
+
+/// Evaluates an integer flag and returns its resolved value (or `default_value`).
+pub fn Client.int_value<P: Provider>(
+    client: Client<P>,
+    key: str,
+    default_value: i64,
+    context: Context,
+) -> i64 {
+    client.int_details(key, default_value, context).value
+}
+
+/// Evaluates a floating-point flag and returns full `Details<f64>`.
+pub fn Client.float_details<P: Provider>(
+    client: Client<P>,
+    key: str,
+    default_value: f64,
+    context: Context,
+) -> Details<f64> {
+    let merged = merge_client_context(client, context)
+    let (eff_ctx, hctx) = run_before_hooks(client, key.clone(), .Float, .Float(default_value), move merged)
+    let d = client.provider.resolve_float(key, default_value, eff_ctx)
+    if !client.hooks.is_empty() {
+        let vd: Details<Value> = Details {
+            flag_key: d.flag_key.clone(),
+            value: Value.Float(d.value),
+            variant: d.variant.clone(),
+            reason: d.reason,
+            error_code: d.error_code,
+            error_message: d.error_message.clone(),
+        }
+        run_after_hooks(client, hctx, vd)
+    }
+    d
+}
+
+/// Evaluates a floating-point flag and returns its resolved value (or `default_value`).
+pub fn Client.float_value<P: Provider>(
+    client: Client<P>,
+    key: str,
+    default_value: f64,
+    context: Context,
+) -> f64 {
+    client.float_details(key, default_value, context).value
+}
+
+/// Evaluates a structured (`Object` or `Array`) flag and returns full `Details<Value>`.
+pub fn Client.object_details<P: Provider>(
+    client: Client<P>,
+    key: str,
+    move default_value: Value,
+    context: Context,
+) -> Details<Value> {
+    let merged = merge_client_context(client, context)
+    let (eff_ctx, hctx) = run_before_hooks(client, key.clone(), .Object, default_value.clone(), move merged)
+    let d = client.provider.resolve_object(key, move default_value, eff_ctx)
+    if !client.hooks.is_empty() {
+        run_after_hooks(client, hctx, d)
+    }
+    d
+}
+
+/// Evaluates a structured (`Object` or `Array`) flag and returns its resolved `Value` (or `default_value`).
+pub fn Client.object_value<P: Provider>(
+    client: Client<P>,
+    key: str,
+    move default_value: Value,
+    context: Context,
+) -> Value {
+    client.object_details(key, move default_value, context).value
+}
+
+/// Evaluates a flag of any `Value` kind and returns full `Details<Value>`.
+pub fn Client.value_details<P: Provider>(
+    client: Client<P>,
+    key: str,
+    move default_value: Value,
+    context: Context,
+) -> Details<Value> {
+    let merged = merge_client_context(client, context)
+    let kind = default_value.kind()
+    let (eff_ctx, hctx) = run_before_hooks(client, key.clone(), kind, default_value.clone(), move merged)
+    let d = client.provider.resolve_value(key, move default_value, eff_ctx)
+    if !client.hooks.is_empty() {
+        run_after_hooks(client, hctx, d)
+    }
+    d
+}
+
+/// Blood service interface for effect-based feature-flag evaluation via `needs { flags.Evaluator }`.
+///
+/// Applications wire a provider at startup or in tests with `provide { flags.Evaluator.Memory(move set) } { ... }`.
+pub service Evaluator default Evaluator.Noop {
+    /// Resolves a boolean flag with full OpenFeature details.
+    fn bool_details(key: str, default_value: bool, context: Context) -> Details<bool>
+    /// Resolves a string flag with full OpenFeature details.
+    fn str_details(key: str, default_value: str, context: Context) -> Details<str>
+    /// Resolves an integer flag with full OpenFeature details.
+    fn int_details(key: str, default_value: i64, context: Context) -> Details<i64>
+    /// Resolves a floating-point flag with full OpenFeature details.
+    fn float_details(key: str, default_value: f64, context: Context) -> Details<f64>
+    /// Resolves a structured (`Object` or `Array`) flag with full OpenFeature details.
+    fn object_details(key: str, move default_value: Value, context: Context) -> Details<Value>
+}
+
+/// Default no-op layer for `flags.Evaluator` returning caller defaults with `Reason.Default`.
+pub layer Evaluator.Noop: Evaluator {
+    fn bool_details(key: str, default_value: bool, _context: Context) -> Details<bool> {
+        Details.ok(key, default_value, .None, .Default)
+    }
+    fn str_details(key: str, default_value: str, _context: Context) -> Details<str> {
+        Details.ok(key, default_value.clone(), .None, .Default)
+    }
+    fn int_details(key: str, default_value: i64, _context: Context) -> Details<i64> {
+        Details.ok(key, default_value, .None, .Default)
+    }
+    fn float_details(key: str, default_value: f64, _context: Context) -> Details<f64> {
+        Details.ok(key, default_value, .None, .Default)
+    }
+    fn object_details(key: str, move default_value: Value, _context: Context) -> Details<Value> {
+        Details.ok(key, move default_value, .None, .Default)
+    }
+}
+
+/// In-memory layer for `flags.Evaluator` backed by an owned `FlagSet`.
+pub layer Evaluator.Memory(move flag_set: FlagSet): Evaluator {
+    fn bool_details(key: str, default_value: bool, context: Context) -> Details<bool> {
+        evaluate_bool(flag_set, key, default_value, context)
+    }
+    fn str_details(key: str, default_value: str, context: Context) -> Details<str> {
+        evaluate_str(flag_set, key, default_value, context)
+    }
+    fn int_details(key: str, default_value: i64, context: Context) -> Details<i64> {
+        evaluate_int(flag_set, key, default_value, context)
+    }
+    fn float_details(key: str, default_value: f64, context: Context) -> Details<f64> {
+        evaluate_float(flag_set, key, default_value, context)
+    }
+    fn object_details(key: str, move default_value: Value, context: Context) -> Details<Value> {
+        evaluate_object(flag_set, key, move default_value, context)
+    }
+}
+
+/// Convenience helper evaluating a boolean flag through the ambient `flags.Evaluator` service.
+pub fn bool_value(key: str, default_value: bool, context: Context) -> bool needs { Evaluator } {
+    Evaluator.bool_details(key, default_value, context).value
+}
+
+/// Convenience helper evaluating a string flag through the ambient `flags.Evaluator` service.
+pub fn str_value(key: str, default_value: str, context: Context) -> str needs { Evaluator } {
+    Evaluator.str_details(key, default_value, context).value
+}
+
+/// Convenience helper evaluating an integer flag through the ambient `flags.Evaluator` service.
+pub fn int_value(key: str, default_value: i64, context: Context) -> i64 needs { Evaluator } {
+    Evaluator.int_details(key, default_value, context).value
+}
+
+/// Convenience helper evaluating a floating-point flag through the ambient `flags.Evaluator` service.
+pub fn float_value(key: str, default_value: f64, context: Context) -> f64 needs { Evaluator } {
+    Evaluator.float_details(key, default_value, context).value
+}
+
+/// Convenience helper evaluating a structured flag through the ambient `flags.Evaluator` service.
+pub fn object_value(key: str, move default_value: Value, context: Context) -> Value needs { Evaluator } {
+    Evaluator.object_details(key, move default_value, context).value
+}

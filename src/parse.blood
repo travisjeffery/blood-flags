@@ -1,0 +1,418 @@
+/// JSON, YAML, and TOML flag-definition parsers producing validated `FlagSet` values.
+///
+/// All three formats share one canonical schema decoded via `FlagSet.from_value`:
+/// - `flags`: object mapping flag keys to `{ state|enabled, variants, default_variant|defaultVariant,
+///   disabled_variant|disabledVariant, rules }`
+/// - `segments` (optional): object mapping segment keys to `{ included, excluded, when|predicate }`
+///
+/// Pure Blood (`caps: []`): operates strictly on in-memory text or byte slices.
+namespace flags
+
+priv fn value_from_toml(v: toml.Value) -> Value {
+    match v {
+        .Str { v: s } => .Str(s.clone()),
+        .Int { v: n } => .Int(n),
+        .Float { v: f } => .Float(f),
+        .Bool { v: b } => .Bool(b),
+        .DateTime { raw, .. } => .Str(raw.clone()),
+        .Array { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(value_from_toml(items[i]))
+            }
+            .Array(out)
+        },
+        .Table { entries } => {
+            let out: Map<str, Value> = Map.new()
+            for i in 0..entries.len() {
+                out.insert(entries[i].key.clone(), value_from_toml(entries[i].value))
+            }
+            .Object(out)
+        },
+    }
+}
+
+priv fn value_from_yaml_node(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value fails { Error } {
+    if depth > 128u64 {
+        fail Error.parse("YAML document exceeds maximum nesting depth")
+    }
+    let resolved = doc.resolve(id) ?? {
+        fail Error.parse("unresolved or cyclic YAML alias")
+    }
+    match doc.kind(resolved) {
+        .Doc => {
+            let .Some(child) = doc.first_child(resolved) else { return .Null }
+            value_from_yaml_node(doc, child, depth + 1u64)?
+        },
+        .Scalar => {
+            let style = doc.scalar_style(resolved)
+            if style is .Plain {
+                if doc.is_null(resolved) { return .Null }
+                if doc.as_bool(resolved) is .Some(b) { return .Bool(b) }
+                if doc.as_i64(resolved) is .Some(n) { return .Int(n) }
+                if doc.as_f64(resolved) is .Some(f) { return .Float(f) }
+            }
+            match doc.as_str(resolved) {
+                .Some(s) => .Str(s),
+                .None => .Null,
+            }
+        },
+        .Seq => {
+            let out: Vec<Value> = []
+            let cur = doc.first_child(resolved)
+            while cur is .Some(child) {
+                out.push(value_from_yaml_node(doc, child, depth + 1u64)?)
+                cur = doc.next_child(resolved, child)
+            }
+            .Array(out)
+        },
+        .Map => {
+            let out: Map<str, Value> = Map.new()
+            let cur = doc.first_child(resolved)
+            while cur is .Some(k_node) {
+                let .Some(v_node) = doc.next_child(resolved, k_node) else {
+                    fail Error.parse("malformed YAML mapping entry")
+                }
+                let k_res = doc.resolve(k_node) ?? {
+                    fail Error.parse("unresolved YAML mapping key alias")
+                }
+                let .Some(key_str) = doc.as_str(k_res) else {
+                    fail Error.parse("YAML mapping key must be a string scalar")
+                }
+                let val = value_from_yaml_node(doc, v_node, depth + 1u64)?
+                out.insert(key_str, move val)
+                cur = doc.next_child(resolved, v_node)
+            }
+            .Object(out)
+        },
+        .Alias => fail Error.parse("unexpected unresolved YAML alias"),
+    }
+}
+
+priv fn obj_field_any(obj: Map<str, Value>, k1: str, k2: str) -> Option<view Value> {
+    if obj.get_view(k1) is .Some(v) { return .Some(v) }
+    obj.get_view(k2)
+}
+
+priv fn parse_match_op(raw: str) -> MatchOp fails { Error } {
+    if raw == "equals" || raw == "eq" || raw == "==" { return .Equals }
+    if raw == "not_equals" || raw == "notEquals" || raw == "neq" || raw == "!=" { return .NotEquals }
+    if raw == "in" { return .In }
+    if raw == "contains" { return .Contains }
+    if raw == "starts_with" || raw == "startsWith" { return .StartsWith }
+    if raw == "ends_with" || raw == "endsWith" { return .EndsWith }
+    if raw == "less_than" || raw == "lessThan" || raw == "lt" || raw == "<" { return .LessThan }
+    if raw == "less_or_equal" || raw == "lessOrEqual" || raw == "lte" || raw == "<=" { return .LessOrEqual }
+    if raw == "greater_than" || raw == "greaterThan" || raw == "gt" || raw == ">" { return .GreaterThan }
+    if raw == "greater_or_equal" || raw == "greaterOrEqual" || raw == "gte" || raw == ">=" { return .GreaterOrEqual }
+    if raw == "semver_equals" || raw == "semverEquals" || raw == "semver_eq" { return .SemverEquals }
+    if raw == "semver_less_than" || raw == "semverLessThan" || raw == "semver_lt" { return .SemverLessThan }
+    if raw == "semver_less_or_equal" || raw == "semverLessOrEqual" || raw == "semver_lte" { return .SemverLessOrEqual }
+    if raw == "semver_greater_than" || raw == "semverGreaterThan" || raw == "semver_gt" { return .SemverGreaterThan }
+    if raw == "semver_greater_or_equal" || raw == "semverGreaterOrEqual" || raw == "semver_gte" { return .SemverGreaterOrEqual }
+    if raw == "semver_matches" || raw == "semverMatches" { return .SemverMatches }
+    if raw == "exists" { return .Exists }
+    fail Error.parse("unknown targeting operator '$raw'")
+}
+
+priv fn parse_predicate_value(v: Value, depth: u64) -> Predicate fails { Error } {
+    if depth > MAX_EVAL_DEPTH {
+        fail Error.parse("targeting predicate exceeds maximum nesting depth")
+    }
+    let .Some(obj) = v.as_object() else {
+        fail Error.parse("targeting predicate must be an object")
+    }
+
+    if obj.get_view("all") is .Some(all_v) {
+        let .Some(arr) = all_v.as_array() else { fail Error.parse("`all` must be an array of predicates") }
+        let out: Vec<Predicate> = Vec.with_capacity(arr.len())
+        for i in 0..arr.len() {
+            out.push(parse_predicate_value(arr[i], depth + 1u64)?)
+        }
+        return .All(out)
+    }
+    if obj.get_view("any") is .Some(any_v) {
+        let .Some(arr) = any_v.as_array() else { fail Error.parse("`any` must be an array of predicates") }
+        let out: Vec<Predicate> = Vec.with_capacity(arr.len())
+        for i in 0..arr.len() {
+            out.push(parse_predicate_value(arr[i], depth + 1u64)?)
+        }
+        return .Any(out)
+    }
+    if obj.get_view("not") is .Some(not_v) {
+        let inner = parse_predicate_value(not_v, depth + 1u64)?
+        return .Not(Box.new(move inner))
+    }
+    if obj.get_view("segment") is .Some(seg_v) {
+        let .Some(seg_key) = seg_v.as_str() else { fail Error.parse("`segment` must be a string") }
+        return .Segment(seg_key.to_owned())
+    }
+    if obj.get_view("attribute") is .Some(attr_v) {
+        let .Some(attr) = attr_v.as_str() else { fail Error.parse("clause `attribute` must be a string") }
+        let .Some(op_v) = obj.get_view("op") else { fail Error.parse("clause missing `op` field") }
+        let .Some(op_str) = op_v.as_str() else { fail Error.parse("clause `op` must be a string") }
+        let op = parse_match_op(op_str)?
+        let target: Value = match obj.get_view("value") {
+            .Some(tv) => tv.to_owned(),
+            .None => Value.Null,
+        }
+        return .Clause(Clause { attribute: attr.to_owned(), op, value: target })
+    }
+    fail Error.parse("predicate object must contain one of `all`, `any`, `not`, `segment`, or `attribute`")
+}
+
+priv fn parse_weight_u32(v: Value) -> u32 fails { Error } {
+    let .Some(n) = v.as_i64() else {
+        fail Error.parse("rollout bucket weight must be a non-negative integer in 0..=10000")
+    }
+    if n < 0i64 || n > BASIS_POINTS_TOTAL.to_i64() {
+        fail Error.parse("rollout bucket weight $n out of range 0..=$BASIS_POINTS_TOTAL")
+    }
+    n.to_u32()
+}
+
+priv fn parse_rollout_value(v: Value) -> Rollout fails { Error } {
+    let .Some(obj) = v.as_object() else {
+        fail Error.parse("`rollout` must be an object")
+    }
+    let bucket_by: Option<str> = match obj_field_any(obj, "bucket_by", "bucketBy") {
+        .Some(bv) => match bv.as_str() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => if bv.is_null() { .None } else { fail Error.parse("`bucket_by` must be a string") },
+        },
+        .None => .None,
+    }
+    let salt: Option<str> = match obj.get_view("salt") {
+        .Some(sv) => match sv.as_str() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => if sv.is_null() { .None } else { fail Error.parse("`salt` must be a string") },
+        },
+        .None => .None,
+    }
+    let buckets: Vec<Bucket> = []
+    if obj.get_view("buckets") is .Some(bv) {
+        let .Some(arr) = bv.as_array() else { fail Error.parse("rollout `buckets` must be an array") }
+        for i in 0..arr.len() {
+            let .Some(bo) = arr[i].as_object() else { fail Error.parse("rollout bucket entry must be an object") }
+            let .Some(vv) = bo.get_view("variant") else { fail Error.parse("rollout bucket missing `variant`") }
+            let .Some(vname) = vv.as_str() else { fail Error.parse("rollout bucket `variant` must be a string") }
+            let .Some(wv) = bo.get_view("weight") else { fail Error.parse("rollout bucket missing `weight`") }
+            let weight = parse_weight_u32(wv)?
+            buckets.push(Bucket { variant: vname.to_owned(), weight })
+        }
+    } else if obj.get_view("weights") is .Some(wv) {
+        let .Some(wm) = wv.as_object() else { fail Error.parse("rollout `weights` must be a map") }
+        for vk in wm.keys_view() {
+            let .Some(val) = wm.get_view(vk) else { continue }
+            let weight = parse_weight_u32(val)?
+            buckets.push(Bucket { variant: vk.clone(), weight })
+        }
+    } else {
+        fail Error.parse("rollout must specify `buckets` or `weights`")
+    }
+    Rollout { bucket_by, salt, buckets }
+}
+
+priv fn parse_rule_value(v: Value) -> Rule fails { Error } {
+    let .Some(obj) = v.as_object() else {
+        fail Error.parse("targeting rule must be an object")
+    }
+    let name: str = match obj.get_view("name") {
+        .Some(nv) => match nv.as_str() {
+            .Some(s) => s.to_owned(),
+            .None => fail Error.parse("rule `name` must be a string"),
+        },
+        .None => "",
+    }
+    let predicate: Predicate = if obj_field_any(obj, "when", "predicate") is .Some(pv) {
+        parse_predicate_value(pv, 0u64)?
+    } else {
+        parse_predicate_value(v, 0u64)?
+    }
+    let allocation: Allocation = if obj.get_view("variant") is .Some(vv) {
+        let .Some(vname) = vv.as_str() else { fail Error.parse("rule `variant` must be a string") }
+        .Variant(vname.to_owned())
+    } else if obj.get_view("rollout") is .Some(rv) {
+        .Rollout(parse_rollout_value(rv)?)
+    } else {
+        fail Error.parse("targeting rule must specify either `variant` or `rollout`")
+    }
+    Rule { name, predicate, allocation }
+}
+
+priv fn parse_str_list(v: Value, field_name: str) -> Vec<str> fails { Error } {
+    let .Some(arr) = v.as_array() else { fail Error.parse("`$field_name` must be an array of strings") }
+    let out: Vec<str> = Vec.with_capacity(arr.len())
+    for i in 0..arr.len() {
+        let .Some(s) = arr[i].as_str() else { fail Error.parse("`$field_name` elements must be strings") }
+        out.push(s.to_owned())
+    }
+    out
+}
+
+priv fn parse_segment_value(key: str, v: Value) -> Segment fails { Error } {
+    let .Some(obj) = v.as_object() else {
+        fail Error.parse("segment '$key' must be an object")
+    }
+    let included: Vec<str> = match obj.get_view("included") {
+        .Some(iv) => parse_str_list(iv, "included")?,
+        .None => [],
+    }
+    let excluded: Vec<str> = match obj.get_view("excluded") {
+        .Some(ev) => parse_str_list(ev, "excluded")?,
+        .None => [],
+    }
+    let predicate: Option<Predicate> = match obj_field_any(obj, "when", "predicate") {
+        .Some(pv) => if pv.is_null() { .None } else { .Some(parse_predicate_value(pv, 0u64)?) },
+        .None => .None,
+    }
+    Segment { key: key.clone(), included, excluded, predicate }
+}
+
+priv fn parse_flag_state(obj: Map<str, Value>, key: str) -> FlagState fails { Error } {
+    if obj.get_view("state") is .Some(sv) {
+        let .Some(s) = sv.as_str() else { fail Error.parse("flag '$key' `state` must be a string") }
+        if s == "ENABLED" || s == "enabled" { return .Enabled }
+        if s == "DISABLED" || s == "disabled" { return .Disabled }
+        fail Error.parse("flag '$key' has invalid state '$s' (expected ENABLED or DISABLED)")
+    }
+    if obj.get_view("enabled") is .Some(ev) {
+        let .Some(b) = ev.as_bool() else { fail Error.parse("flag '$key' `enabled` must be a bool") }
+        return if b { .Enabled } else { .Disabled }
+    }
+    .Enabled
+}
+
+priv fn parse_flag_value(key: str, v: Value) -> Flag fails { Error } {
+    let .Some(obj) = v.as_object() else {
+        fail Error.parse("flag '$key' must be an object")
+    }
+    let state = parse_flag_state(obj, key)?
+    let .Some(vars_v) = obj.get_view("variants") else {
+        fail Error.parse("flag '$key' missing `variants`")
+    }
+    let .Some(vars_map) = vars_v.as_object() else {
+        fail Error.parse("flag '$key' `variants` must be an object")
+    }
+    let variants: Map<str, Value> = Map.new()
+    for vk in vars_map.keys_view() {
+        if vars_map.get_view(vk) is .Some(vv) {
+            variants.insert(vk.clone(), vv.to_owned())
+        }
+    }
+    let .Some(def_v) = obj_field_any(obj, "default_variant", "defaultVariant") else {
+        fail Error.parse("flag '$key' missing `default_variant`")
+    }
+    let .Some(default_variant) = def_v.as_str() else {
+        fail Error.parse("flag '$key' `default_variant` must be a string")
+    }
+    let disabled_variant: Option<str> = match obj_field_any(obj, "disabled_variant", "disabledVariant") {
+        .Some(dv) => match dv.as_str() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => if dv.is_null() { .None } else { fail Error.parse("flag '$key' `disabled_variant` must be a string") },
+        },
+        .None => .None,
+    }
+    let rules: Vec<Rule> = []
+    if obj.get_view("rules") is .Some(rv) {
+        let .Some(arr) = rv.as_array() else { fail Error.parse("flag '$key' `rules` must be an array") }
+        for i in 0..arr.len() {
+            rules.push(parse_rule_value(arr[i])?)
+        }
+    }
+    Flag {
+        key: key.clone(),
+        state,
+        variants,
+        default_variant: default_variant.to_owned(),
+        disabled_variant,
+        rules,
+    }
+}
+
+/// Decodes and validates a `FlagSet` from a structured `flags.Value` object.
+pub fn FlagSet.from_value(root: Value) -> FlagSet fails { Error } {
+    let .Some(obj) = root.as_object() else {
+        fail Error.parse("flag-set document root must be an object")
+    }
+    let fs = FlagSet.new()
+    if obj.get_view("segments") is .Some(segs_v) {
+        let .Some(segs_map) = segs_v.as_object() else {
+            fail Error.parse("`segments` must be an object")
+        }
+        for sk in segs_map.keys_view() {
+            if segs_map.get_view(sk) is .Some(sv) {
+                fs.insert_segment(parse_segment_value(sk, sv)?)
+            }
+        }
+    }
+    let .Some(flags_v) = obj.get_view("flags") else {
+        fail Error.parse("flag-set document missing `flags` object")
+    }
+    let .Some(flags_map) = flags_v.as_object() else {
+        fail Error.parse("`flags` must be an object")
+    }
+    for fk in flags_map.keys_view() {
+        if flags_map.get_view(fk) is .Some(fv) {
+            fs.insert_flag(parse_flag_value(fk, fv)?)
+        }
+    }
+    fs.validate()?
+    fs
+}
+
+/// Parses and validates a `FlagSet` from JSON text.
+pub fn parse_json(text: str) -> FlagSet fails { Error } {
+    let jv = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { at, expected, .. } => fail Error.parse("invalid JSON at byte $at (expected $expected)")
+    }
+    FlagSet.from_value(Value.from_json(jv))?
+}
+
+/// Parses and validates a `FlagSet` from raw UTF-8 JSON bytes.
+pub fn parse_json_bytes(bytes: [u8]) -> FlagSet fails { Error } {
+    let jv = try { std.json.Value.parse_bytes(bytes)? } catch {
+        std.json.Bad { at, expected, .. } => fail Error.parse("invalid JSON at byte $at (expected $expected)")
+    }
+    FlagSet.from_value(Value.from_json(jv))?
+}
+
+/// Parses and validates a `FlagSet` from YAML 1.2.2 text.
+pub fn parse_yaml(text: str) -> FlagSet fails { Error } {
+    let doc = try { yaml.parse(text)? } catch {
+        yaml.Error { line, col, kind, .. } => fail Error.parse("invalid YAML at $line:$col ($kind)")
+    }
+    let .Some(root_id) = doc.root_id() else {
+        fail Error.parse("empty YAML document")
+    }
+    let val = value_from_yaml_node(doc, root_id, 0u64)?
+    FlagSet.from_value(val)?
+}
+
+/// Parses and validates a `FlagSet` from raw UTF-8 YAML 1.2.2 bytes.
+pub fn parse_yaml_bytes(bytes: [u8]) -> FlagSet fails { Error } {
+    let doc = try { yaml.parse_bytes(bytes)? } catch {
+        yaml.Error { line, col, kind, .. } => fail Error.parse("invalid YAML at $line:$col ($kind)")
+    }
+    let .Some(root_id) = doc.root_id() else {
+        fail Error.parse("empty YAML document")
+    }
+    let val = value_from_yaml_node(doc, root_id, 0u64)?
+    FlagSet.from_value(val)?
+}
+
+/// Parses and validates a `FlagSet` from TOML text.
+pub fn parse_toml(text: str) -> FlagSet fails { Error } {
+    let tv = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail Error.parse("invalid TOML at $line:$col: $msg")
+    }
+    FlagSet.from_value(value_from_toml(tv))?
+}
+
+/// Parses and validates a `FlagSet` from raw UTF-8 TOML bytes.
+pub fn parse_toml_bytes(bytes: [u8]) -> FlagSet fails { Error } {
+    let tv = try { toml.parse_bytes(bytes)? } catch {
+        toml.Error { line, col, msg, .. } => fail Error.parse("invalid TOML at $line:$col: $msg")
+    }
+    FlagSet.from_value(value_from_toml(tv))?
+}
