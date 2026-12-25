@@ -15,17 +15,19 @@ Pure-Blood, zero-`unsafe` feature-flag evaluation engine and OpenFeature-compati
 
 Requires Blood `0.0.22` (`blood --version`).
 
-Add the pure evaluation and SDK package (`caps: []`):
+Add the pure evaluation and SDK package (`caps: []`, package name `flags`):
 
 ```sh
-blood pkg add github:travisjeffery/blood-flags@v0.1.0
+blood pkg add github:travisjeffery/blood-flags@v0.1.0 --name flags
 ```
 
-Optionally add the filesystem loader package (`caps: [.Fs]`):
+Optionally add the filesystem loader package (`caps: [.Fs]`, package name `flags.fs`):
 
 ```sh
-blood pkg add github:travisjeffery/blood-flags@v0.1.0 --path pkg/fs --name blood-flags.fs --caps Fs
+blood pkg add github:travisjeffery/blood-flags@v0.1.0 --path pkg/fs --name flags.fs --caps Fs
 ```
+
+> Note: Blood 0.0.22 requires fetched package names to be lower-case ASCII words (no hyphens), so `--name flags` matches `package.blood` (`name: "flags"`).
 
 ## Usage
 
@@ -166,7 +168,7 @@ let enabled = client.bool_value("file-flag", false, flags.Context.empty())
 
 ## Architecture Notes
 
-- **Workspace & capability separation:** The repository root (`package.blood`) publishes the pure `blood-flags` library (`caps: []`) with source confined to `src/`. Filesystem I/O lives in its own workspace member (`pkg/fs`, `caps: [.Fs]`), and runnable example binaries live in `examples/` (`caps: [.Fs, .Stdio]`) so downstream consumers fetching `blood-flags` never pull in executables or ambient host capabilities.
+- **Workspace & capability separation:** The repository root (`package.blood`) publishes the pure `flags` library (`caps: []`) with source confined to `src/`. Filesystem I/O lives in its own workspace member (`pkg/fs`, package `flags.fs`, `caps: [.Fs]`), and runnable example binaries live in `examples/` (`caps: [.Fs, .Stdio]`) so downstream consumers fetching `flags` never pull in executables or ambient host capabilities.
 - **Zero `unsafe`, zero FFI:** Every parser, evaluator, hash function, and SDK type is pure Blood.
 - **Deterministic rollout bucketing:** `bucket_key(salt, subject)` computes `murmur3_32("${salt}:${subject}", 0) % 10_000` using Austin Appleby's canonical 32-bit `x86_32` MurmurHash3 with explicit little-endian block assembly and `@overflow(wrap)` arithmetic. `salt` defaults to `flag.key` unless `rollout.salt` is set; `subject` defaults to `context.targeting_key` unless `rollout.bucket_by` names another context attribute. Because bucket assignment checks cumulative thresholds (`bucket < sum(weights[0..=i])`), increasing a rollout's weight is strictly monotonic: subjects already in the rollout never drop out.
 - **Single validated schema across JSON, YAML, and TOML:** `parse_json*`, `parse_yaml*`, and `parse_toml*` normalize each document into `flags.Value` and run one `FlagSet.from_value` decoder + `FlagSet.validate` pass (checking variant existence, rollout weight ceiling `<= 10_000`, segment references, cycle detection, and SemVer literal syntax). Both `snake_case` (`default_variant`, `bucket_by`) and OpenFeature/flagd `camelCase` (`defaultVariant`, `bucketBy`) keys are accepted.
@@ -176,8 +178,8 @@ let enabled = client.bool_value("file-flag", false, flags.Context.empty())
 
 | Workspace Member | Package Name | `caps` | `test_caps` |
 |---|---|---|---|
-| `.` (`src/`) | `blood-flags` | `[]` | `[]` |
-| `pkg/fs` | `blood-flags.fs` | `[.Fs]` | `[.Env, .Fs]` |
+| `.` (`src/`) | `flags` | `[]` | `[]` |
+| `pkg/fs` | `flags.fs` | `[.Fs]` | `[.Env, .Fs]` |
 | `examples` | `blood-flags-examples` | `[.Fs, .Stdio]` | `[.Env, .Fs, .Stdio]` |
 
 ## Testing & Verification

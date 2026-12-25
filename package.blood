@@ -2,7 +2,7 @@
 /// Pure core (`caps: []`) with in-memory evaluation, deterministic MurmurHash3 32-bit rollouts,
 /// targeting rules, segments, SemVer matching, and JSON/YAML/TOML parsing.
 Package {
-    name: "blood-flags"
+    name: "flags"
     version: "0.1.0"
     src: "src"
     caps: []
