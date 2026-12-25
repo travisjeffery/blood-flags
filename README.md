@@ -21,13 +21,9 @@ Add the pure evaluation and SDK package (`caps: []`, package name `flags`):
 blood pkg add github:travisjeffery/blood-flags@v0.1.0 --name flags
 ```
 
-Optionally add the filesystem loader package (`caps: [.Fs]`, package name `flags.fs`):
-
-```sh
-blood pkg add github:travisjeffery/blood-flags@v0.1.0 --path pkg/fs --name flags.fs --caps Fs
-```
-
 > Note: Blood 0.0.22 requires fetched package names to be lower-case ASCII words (no hyphens), so `--name flags` matches `package.blood` (`name: "flags"`).
+
+To load flag definitions from files in an application that already holds `.Fs`, read the bytes with `std.sys.Fs.read(path)?` and pass them to `flags.parse_json_bytes`, `flags.parse_yaml_bytes`, or `flags.parse_toml_bytes` (or use the `pkg/fs` workspace member `flags.fs`, `caps: [.Fs]`, directly inside this workspace).
 
 ## Usage
 
